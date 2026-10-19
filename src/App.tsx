@@ -2,6 +2,7 @@ import { useReadOnly } from "./sync";
 import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from "react";
 import { Routes, Route, Navigate } from "react-router";
 
+const Reports = lazy(() => import("./pages/Reports"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const RetiredAccounts = lazy(() => import("./pages/RetiredAccounts"));
 const OtherAccounts = lazy(() => import("./pages/OtherAccounts"));
@@ -61,6 +62,7 @@ function App() {
         <Suspense fallback={<div className="empty-state"><p>Loading…</p></div>}>
           <Routes>
             <Route path="/" element={<Dashboard />} />
+            <Route path="/reports" element={<Reports />} />
             <Route path="/retired-accounts" element={<RetiredAccounts />} />
             <Route path="/other-accounts" element={<OtherAccounts />} />
             <Route path="/account/:id" element={<AccountDetail />} />

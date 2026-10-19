@@ -1,6 +1,7 @@
+import WealthComparison from "../components/WealthComparison";
 import { useReadOnly } from "../sync";
 import { useState, useEffect, useCallback, useRef } from "react";
-import { useNavigate } from "react-router";
+import { NavLink, useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
 import { useLiveData } from "../useLiveData";
 import { Cell, Pie, PieChart } from "recharts";
@@ -448,11 +449,17 @@ export default function Dashboard() {
             className="btn btn-secondary"
             onClick={() => navigate("/settings")}
             title="Settings"
+            aria-label="Settings"
           >
-            ⚙
+            <span className="settings-cog" aria-hidden="true">⚙</span>
           </button></>}
         </div>
       </div>
+
+      <nav className="report-top-nav dashboard-nav" aria-label="Main navigation">
+        <NavLink to="/" end>Dashboard</NavLink>
+        <NavLink to="/reports">Reports</NavLink>
+      </nav>
 
       {status && (
         <div className={`status status-${status.type}`}>{status.message}</div>
@@ -502,6 +509,8 @@ export default function Dashboard() {
           {totalAccount && (
             <div className="card-grid">{renderCard(totalAccount)}</div>
           )}
+
+          <WealthComparison total={totalAccount?.latest_balance} />
 
           {/* Positive balances */}
           {positiveAccounts.length > 0 && (

@@ -1395,6 +1395,485 @@ fn get_other_accounts_summary(state: State<'_, AppState>) -> Result<Vec<AccountS
     with_db_ro(&state, |db| query_display_summaries(db, true))
 }
 
+// ---------------------------------------------------------------------------
+// Read-only financial reports. Historical totals are never rewritten.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Clone)]
+struct ReportBalance {
+    balance: f64,
+    recorded_date: String,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct ReportTotals {
+    assets: Option<ReportBalance>,
+    debt: Option<ReportBalance>,
+    net_worth: Option<ReportBalance>,
+    missing_accounts: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportAccount {
+    account: Account,
+    is_retired: bool,
+    opening: Option<ReportBalance>,
+    closing: Option<ReportBalance>,
+    change: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportMortgage {
+    id: String,
+    name: String,
+    opening_debt: Option<f64>,
+    closing_debt: Option<f64>,
+    reduction: Option<f64>,
+    balance_date: Option<String>,
+    interest_rate: Option<f64>,
+    repayment_amount: Option<f64>,
+    repayment_frequency: Option<u32>,
+    repayment_frequency_unit: Option<String>,
+    rate_expiry: Option<String>,
+    payoff_date: Option<String>,
+    payoff_status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportEquityValue {
+    valuation: Option<ReportBalance>,
+    debt: Option<f64>,
+    equity: Option<f64>,
+    equity_percent: Option<f64>,
+    loan_to_value: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportEquity {
+    id: String,
+    name: String,
+    opening: ReportEquityValue,
+    closing: ReportEquityValue,
+    change: Option<f64>,
+    liabilities: Vec<FinancingLiability>,
+    history: Vec<ReportSeriesPoint>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportSeriesPoint {
+    date: String,
+    value: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportMonth {
+    start_date: String,
+    end_date: String,
+    opening: ReportTotals,
+    closing: ReportTotals,
+    change: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct FinancialReport {
+    first_recorded_date: Option<String>,
+    start_date: String,
+    end_date: String,
+    opening_date: String,
+    generated_date: String,
+    include_ignored: bool,
+    opening: ReportTotals,
+    closing: ReportTotals,
+    net_worth_change: Option<f64>,
+    comparable_change: f64,
+    reconciliation_difference: Option<f64>,
+    accounts: Vec<ReportAccount>,
+    months: Vec<ReportMonth>,
+    net_worth_history: Vec<ReportSeriesPoint>,
+    mortgages: Vec<ReportMortgage>,
+    mortgage_history: Vec<ReportSeriesPoint>,
+    equities: Vec<ReportEquity>,
+}
+
+type ReportHistory = std::collections::HashMap<String, Vec<ReportBalance>>;
+
+fn report_as_of(history: &ReportHistory, id: &str, date: &str) -> Option<ReportBalance> {
+    history
+        .get(id)?
+        .iter()
+        .rev()
+        .find(|value| value.recorded_date.as_str() <= date)
+        .cloned()
+}
+
+fn report_difference(opening: Option<f64>, closing: Option<f64>) -> Option<f64> {
+    opening.zip(closing).map(|(a, b)| b - a)
+}
+
+fn report_totals(
+    history: &ReportHistory,
+    accounts: &[AccountSummary],
+    date: &str,
+    include_ignored: bool,
+) -> ReportTotals {
+    if !include_ignored {
+        return ReportTotals {
+            assets: report_as_of(history, "__assets_total__", date),
+            debt: report_as_of(history, "__liabilities_total__", date).map(|mut point| {
+                point.balance = point.balance.abs();
+                point
+            }),
+            net_worth: report_as_of(history, "__total__", date),
+            missing_accounts: vec![],
+        };
+    }
+    let mut missing_accounts = vec![];
+    let mut assets = 0.0;
+    let mut debt = 0.0;
+    let mut oldest: Option<String> = None;
+    for item in accounts {
+        match report_as_of(history, &item.account.id, date) {
+            Some(point) => {
+                assets += point.balance.max(0.0);
+                debt += (-point.balance).max(0.0);
+                if oldest.as_ref().is_none_or(|d| point.recorded_date < *d) {
+                    oldest = Some(point.recorded_date);
+                }
+            }
+            None => missing_accounts.push(item.account.name.clone()),
+        }
+    }
+    let complete = !accounts.is_empty() && missing_accounts.is_empty();
+    let point = |balance| {
+        complete.then(|| ReportBalance {
+            balance,
+            recorded_date: oldest.clone().unwrap_or_else(|| date.to_string()),
+        })
+    };
+    ReportTotals {
+        assets: point(assets),
+        debt: point(debt),
+        net_worth: point(assets - debt),
+        missing_accounts,
+    }
+}
+
+fn report_equity_value(
+    history: &ReportHistory,
+    asset_id: &str,
+    liability_ids: &[String],
+    date: &str,
+) -> ReportEquityValue {
+    let valuation = report_as_of(history, asset_id, date);
+    let debt = liability_ids.iter().try_fold(0.0, |total, id| {
+        report_as_of(history, id, date).map(|point| total + (-point.balance).max(0.0))
+    });
+    let equity = valuation
+        .as_ref()
+        .zip(debt)
+        .map(|(value, debt)| value.balance - debt);
+    let positive_value = valuation.as_ref().filter(|value| value.balance > 0.0);
+    ReportEquityValue {
+        equity_percent: positive_value
+            .zip(equity)
+            .map(|(value, equity)| equity / value.balance * 100.0),
+        loan_to_value: positive_value
+            .zip(debt)
+            .map(|(value, debt)| debt / value.balance * 100.0),
+        valuation,
+        debt,
+        equity,
+    }
+}
+
+fn query_financial_report(
+    db: &Connection,
+    start_date: &str,
+    end_date: &str,
+    include_ignored: bool,
+    today: NaiveDate,
+) -> Result<FinancialReport, String> {
+    let parse = |date: &str| {
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()
+            .filter(|value| value.format("%Y-%m-%d").to_string() == date)
+    };
+    let start = parse(start_date).ok_or("Choose a valid start date.")?;
+    let end = parse(end_date).ok_or("Choose a valid end date.")?;
+    if start > end {
+        return Err("The start date must be on or before the end date.".into());
+    }
+    if end > today {
+        return Err("Reports can only include dates up to today.".into());
+    }
+    if (end - start).num_days() > 366 * 100 {
+        return Err("Choose a date range of 100 years or less.".into());
+    }
+    let opening_date = start
+        .pred_opt()
+        .ok_or("The start date is out of range.")?
+        .format("%Y-%m-%d")
+        .to_string();
+    // One consistent SQLite read transaction also protects against external writers.
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut all_accounts = query_accounts_summary(&tx, false)?;
+    all_accounts.extend(query_accounts_summary(&tx, true)?);
+    all_accounts
+        .retain(|item| !item.account.id.starts_with("__") && item.account.currency == "NZD");
+    let accounts: Vec<_> = all_accounts
+        .iter()
+        .filter(|item| include_ignored || !item.account.is_ignored)
+        .cloned()
+        .collect();
+    // Picker choices cover saved history, independently of the selected report range.
+    let first_recorded_date: Option<String> = tx.query_row(
+        "SELECT MIN(v.recorded_date) FROM account_values v JOIN accounts a ON a.id = v.account_id WHERE a.currency = 'NZD' AND v.recorded_date <= ?1",
+        [today.to_string()], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    let links = liability_asset_links(&tx)?;
+    let mut history = ReportHistory::new();
+    let mut dates = std::collections::BTreeSet::from([opening_date.clone(), end_date.to_string()]);
+    {
+        let mut stmt = tx.prepare("SELECT account_id, balance, recorded_date FROM account_values WHERE recorded_date <= ?1 ORDER BY recorded_date, id").map_err(|e| e.to_string())?;
+        let values = stmt
+            .query_map([end_date], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ReportBalance {
+                        balance: row.get(1)?,
+                        recorded_date: row.get(2)?,
+                    },
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for value in values {
+            let (id, point) = value.map_err(|e| e.to_string())?;
+            if !point.balance.is_finite() {
+                return Err("A saved balance is invalid; correct it before reporting.".into());
+            }
+            if point.recorded_date.as_str() >= start_date {
+                dates.insert(point.recorded_date.clone());
+            }
+            history.entry(id).or_default().push(point);
+        }
+    }
+    let totals = |date: &str| report_totals(&history, &accounts, date, include_ignored);
+    let opening = totals(&opening_date);
+    let closing = totals(end_date);
+    let change = |a: &ReportTotals, b: &ReportTotals| {
+        report_difference(
+            a.net_worth.as_ref().map(|v| v.balance),
+            b.net_worth.as_ref().map(|v| v.balance),
+        )
+    };
+    let net_worth_change = change(&opening, &closing);
+    let mut report_accounts: Vec<_> = accounts
+        .iter()
+        .map(|item| {
+            let opening = report_as_of(&history, &item.account.id, &opening_date);
+            let closing = report_as_of(&history, &item.account.id, end_date);
+            ReportAccount {
+                change: report_difference(
+                    opening.as_ref().map(|v| v.balance),
+                    closing.as_ref().map(|v| v.balance),
+                ),
+                account: item.account.clone(),
+                is_retired: item.is_retired,
+                opening,
+                closing,
+            }
+        })
+        .collect();
+    report_accounts.sort_by(|a, b| {
+        b.change
+            .map(f64::abs)
+            .unwrap_or(-1.0)
+            .total_cmp(&a.change.map(f64::abs).unwrap_or(-1.0))
+            .then(a.account.name.cmp(&b.account.name))
+    });
+    let comparable_change: f64 = report_accounts.iter().filter_map(|item| item.change).sum();
+    let mut months = vec![];
+    let mut month_start = start;
+    loop {
+        let next_month = month_start
+            .with_day(1)
+            .and_then(|d| d.checked_add_months(Months::new(1)))
+            .ok_or("Date range out of bounds.")?;
+        let month_end = next_month.pred_opt().unwrap().min(end);
+        let row_opening = totals(
+            &month_start
+                .pred_opt()
+                .unwrap()
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+        let row_closing = totals(&month_end.format("%Y-%m-%d").to_string());
+        months.push(ReportMonth {
+            start_date: month_start.to_string(),
+            end_date: month_end.to_string(),
+            change: change(&row_opening, &row_closing),
+            opening: row_opening,
+            closing: row_closing,
+        });
+        if month_end == end {
+            break;
+        }
+        month_start = next_month;
+    }
+    let mortgage_accounts: Vec<_> = accounts
+        .iter()
+        .filter(|item| {
+            let kind = item.account.account_type.to_ascii_lowercase();
+            kind == "loan" || kind.contains("mortgage") || links.contains_key(&item.account.id)
+        })
+        .collect();
+    let mortgages = mortgage_accounts
+        .iter()
+        .map(|item| {
+            let a = &item.account;
+            let opening_debt =
+                report_as_of(&history, &a.id, &opening_date).map(|v| (-v.balance).max(0.0));
+            let close = report_as_of(&history, &a.id, end_date);
+            let closing_debt = close.as_ref().map(|v| (-v.balance).max(0.0));
+            let (_, payoff_date, mut payoff_status) =
+                calculate_repayment_dates(a, close.as_ref().map(|v| v.balance), end);
+            if close.is_none() {
+                payoff_status = Some("No closing balance recorded.".into());
+            } else if closing_debt == Some(0.0) {
+                payoff_status = Some("No outstanding debt at the closing date.".into());
+            }
+            ReportMortgage {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                opening_debt,
+                closing_debt,
+                reduction: opening_debt.zip(closing_debt).map(|(a, b)| a - b),
+                balance_date: close.map(|v| v.recorded_date),
+                interest_rate: a.interest_rate,
+                repayment_amount: a.repayment_amount,
+                repayment_frequency: a.repayment_frequency,
+                repayment_frequency_unit: a.repayment_frequency_unit.clone(),
+                rate_expiry: a.rate_expiry.clone(),
+                payoff_date,
+                payoff_status,
+            }
+        })
+        .collect();
+    let mortgage_history = dates
+        .iter()
+        .map(|date| ReportSeriesPoint {
+            date: date.clone(),
+            value: if mortgage_accounts.is_empty() {
+                None
+            } else {
+                mortgage_accounts.iter().try_fold(0.0, |sum, item| {
+                    report_as_of(&history, &item.account.id, date)
+                        .map(|v| sum + (-v.balance).max(0.0))
+                })
+            },
+        })
+        .collect();
+    let equities = accounts
+        .iter()
+        .filter(|item| {
+            links.values().any(|id| id == &item.account.id)
+                || item.account.account_type.eq_ignore_ascii_case("property")
+        })
+        .map(|item| {
+            let id = &item.account.id;
+            let mut liability_ids: Vec<_> = links
+                .iter()
+                .filter(|(_, owner)| *owner == id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            liability_ids.sort();
+            let opening = report_equity_value(&history, id, &liability_ids, &opening_date);
+            let closing = report_equity_value(&history, id, &liability_ids, end_date);
+            let liabilities = liability_ids
+                .iter()
+                .map(|loan_id| {
+                    let account = all_accounts.iter().find(|a| &a.account.id == loan_id);
+                    let point = report_as_of(&history, loan_id, end_date);
+                    FinancingLiability {
+                        id: loan_id.clone(),
+                        name: account
+                            .map(|a| a.account.name.clone())
+                            .unwrap_or_else(|| "Missing linked account".into()),
+                        balance: point.as_ref().map(|v| v.balance),
+                        recorded_date: point.map(|v| v.recorded_date),
+                        is_retired: account.is_some_and(|a| a.is_retired),
+                        is_ignored: account.is_some_and(|a| a.account.is_ignored),
+                    }
+                })
+                .collect();
+            ReportEquity {
+                id: id.clone(),
+                name: item.account.name.clone(),
+                change: report_difference(opening.equity, closing.equity),
+                opening,
+                closing,
+                liabilities,
+                history: dates
+                    .iter()
+                    .map(|date| ReportSeriesPoint {
+                        date: date.clone(),
+                        value: report_equity_value(&history, id, &liability_ids, date).equity,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    Ok(FinancialReport {
+        first_recorded_date,
+        start_date: start_date.into(),
+        end_date: end_date.into(),
+        opening_date,
+        generated_date: today.to_string(),
+        include_ignored,
+        net_worth_history: dates
+            .iter()
+            .map(|date| ReportSeriesPoint {
+                date: date.clone(),
+                value: totals(date).net_worth.map(|v| v.balance),
+            })
+            .collect(),
+        opening,
+        closing,
+        net_worth_change,
+        comparable_change,
+        reconciliation_difference: net_worth_change.map(|change| change - comparable_change),
+        accounts: report_accounts,
+        months,
+        mortgages,
+        mortgage_history,
+        equities,
+    })
+}
+
+#[tauri::command]
+fn get_financial_report(
+    state: State<'_, AppState>,
+    start_date: String,
+    end_date: String,
+    include_ignored: bool,
+) -> Result<FinancialReport, String> {
+    with_db_ro(&state, |db| {
+        query_financial_report(
+            db,
+            &start_date,
+            &end_date,
+            include_ignored,
+            Local::now().date_naive(),
+        )
+    })
+}
+
+#[cfg(not(target_os = "ios"))]
+#[tauri::command]
+fn print_financial_report(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.print().map_err(|e| e.to_string())
+}
+
 // Retirement is a visibility preference, independent of balance history and totals.
 fn set_account_retired_in_db(
     db: &Connection,
@@ -4398,6 +4877,7 @@ pub fn run() {
             get_other_accounts_summary,
             get_account_history,
             get_account_changes,
+            get_financial_report,
             get_app_version,
             get_sync_status,
             sync_mobile_snapshot
@@ -4477,6 +4957,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_sync_status,
             fetch_akahu_balances,
+            print_financial_report,
             get_accounts_summary,
             set_account_retired,
             set_asset_liabilities,
@@ -4484,6 +4965,7 @@ pub fn run() {
             get_other_accounts_summary,
             get_account_history,
             get_account_changes,
+            get_financial_report,
             get_all_accounts_config,
             toggle_ignore_account,
             add_manual_account,
@@ -4686,5 +5168,189 @@ mod mobile_sync_tests {
         assert!(validate_mobile_snapshot(&incoming)
             .unwrap_err()
             .contains("views"));
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    fn report_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        init_db(&db);
+        db.execute_batch("INSERT INTO accounts(id,name,type,currency,is_ignored) VALUES
+          ('cash','Savings','SAVINGS','NZD',0), ('house','House','Property','NZD',0),
+          ('loan','Mortgage','LOAN','NZD',0), ('retired','Old KiwiSaver','KIWISAVER','NZD',0),
+          ('ignored','Everyday','CHECKING','NZD',1), ('new','New KiwiSaver','KIWISAVER','NZD',0),
+          ('foreign','Foreign currency','CHECKING','USD',0),
+          ('__total__','Total','','NZD',0), ('__assets_total__','Assets','','NZD',0),
+          ('__liabilities_total__','Debt','','NZD',0);
+          UPDATE accounts SET interest_rate=0, repayment_amount=50, repayment_frequency=1,
+            repayment_frequency_unit='months', initial_next_repayment_date='2026-10-31' WHERE id='loan';
+          INSERT INTO settings(key,value) VALUES ('retired_account:retired','true'), ('liability_asset:loan','house');
+          INSERT INTO account_values(account_id,balance,recorded_date) VALUES
+          ('cash',100,'2026-09-30'),('cash',120,'2026-10-10'),('cash',125,'2026-10-10'),
+          ('house',1000,'2026-09-01'),('loan',-400,'2026-09-30'),('loan',-350,'2026-10-15'),('loan',-300,'2026-10-20'),
+          ('retired',50,'2026-09-30'),('retired',0,'2026-10-03'),
+          ('ignored',20,'2026-09-30'),('ignored',30,'2026-10-15'),('new',60,'2026-10-08'),
+          ('foreign',99999,'2026-09-30'),
+          ('__total__',750,'2026-09-30'),('__total__',835,'2026-10-15'),
+          ('__assets_total__',1150,'2026-09-30'),('__assets_total__',1185,'2026-10-15'),
+          ('__liabilities_total__',-400,'2026-09-30'),('__liabilities_total__',-350,'2026-10-15');").unwrap();
+        db
+    }
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 10, 17).unwrap()
+    }
+    fn report(db: &Connection, all: bool) -> FinancialReport {
+        query_financial_report(db, "2026-10-01", "2026-10-15", all, today()).unwrap()
+    }
+    #[test]
+    fn reports_preserve_snapshots_and_reconcile_missing_opening_history() {
+        let db = report_db();
+        let before = db.total_changes();
+        let r = report(&db, false);
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(r.opening_date, "2026-09-30");
+        assert_eq!(r.net_worth_change, Some(85.0));
+        assert_eq!(r.comparable_change, 25.0); // cash +25, loan +50, retired -50
+        assert_eq!(r.reconciliation_difference, Some(60.0));
+        assert_eq!(r.accounts.len(), 5);
+        assert!(r
+            .accounts
+            .iter()
+            .any(|a| a.is_retired && a.change == Some(-50.0)));
+        let cash = r.accounts.iter().find(|a| a.account.id == "cash").unwrap();
+        assert_eq!(cash.closing.as_ref().unwrap().balance, 125.0);
+        let new = r.accounts.iter().find(|a| a.account.id == "new").unwrap();
+        assert!(new.opening.is_none() && new.change.is_none());
+        assert_eq!(r.closing.debt.unwrap().balance, 350.0);
+        assert_eq!(r.mortgages[0].closing_debt, Some(350.0)); // excludes future value
+        assert_eq!(r.equities[0].closing.equity, Some(650.0));
+    }
+    #[test]
+    fn reports_all_accounts_never_treat_unknown_opening_as_zero() {
+        let db = report_db();
+        let r = report(&db, true);
+        assert!(r.opening.net_worth.is_none());
+        assert_eq!(r.opening.missing_accounts, vec!["New KiwiSaver"]);
+        assert_eq!(r.closing.net_worth.unwrap().balance, 865.0);
+        assert!(r.net_worth_change.is_none());
+        assert_eq!(r.accounts.len(), 6);
+        let r = query_financial_report(&db, "2026-10-11", "2026-10-15", true, today()).unwrap();
+        assert_eq!(r.net_worth_change, Some(60.0));
+        assert_eq!(r.reconciliation_difference, Some(0.0));
+    }
+    #[test]
+    fn reports_keep_historical_inclusion_and_show_unattributed_difference() {
+        let db = report_db();
+        db.execute("UPDATE accounts SET is_ignored=1 WHERE id='cash'", [])
+            .unwrap();
+        let r = report(&db, false);
+        assert_eq!(r.net_worth_change, Some(85.0));
+        assert_eq!(r.comparable_change, 0.0);
+        assert_eq!(r.reconciliation_difference, Some(85.0));
+    }
+    #[test]
+    fn reports_equity_includes_ignored_retired_debt_and_preserves_valuation_dates() {
+        let db = report_db();
+        db.execute_batch("UPDATE accounts SET is_ignored=1 WHERE id='loan'; INSERT INTO settings VALUES('retired_account:loan','true');").unwrap();
+        let r = report(&db, false);
+        assert!(r.mortgages.is_empty());
+        let equity = &r.equities[0];
+        assert_eq!(equity.change, Some(50.0));
+        assert_eq!(
+            equity.closing.valuation.as_ref().unwrap().recorded_date,
+            "2026-09-01"
+        );
+        assert_eq!(equity.closing.equity_percent, Some(65.0));
+        assert_eq!(equity.closing.loan_to_value, Some(35.0));
+        assert!(equity.liabilities[0].is_ignored && equity.liabilities[0].is_retired);
+        assert_eq!(
+            equity.liabilities[0].recorded_date.as_deref(),
+            Some("2026-10-15")
+        );
+        assert!(equity
+            .history
+            .iter()
+            .all(|p| p.date.as_str() <= "2026-10-15"));
+    }
+    #[test]
+    fn reports_handle_multiple_loans_missing_values_zero_valuation_and_paid_off_debt() {
+        let db = report_db();
+        db.execute_batch("INSERT INTO accounts(id,name,currency) VALUES('loan2','Second mortgage','NZD'); INSERT INTO settings VALUES('liability_asset:loan2','house');").unwrap();
+        assert!(report(&db, false).equities[0].closing.equity.is_none());
+        db.execute_batch("INSERT INTO account_values(account_id,balance,recorded_date) VALUES ('loan2',-50,'2026-10-15');").unwrap();
+        assert_eq!(report(&db, false).equities[0].closing.debt, Some(400.0));
+        db.execute_batch("INSERT INTO account_values(account_id,balance,recorded_date) VALUES ('house',0,'2026-10-15'),('loan',5,'2026-10-15');").unwrap();
+        let r = report(&db, false);
+        assert_eq!(r.equities[0].closing.equity, Some(-50.0));
+        assert!(
+            r.equities[0].closing.equity_percent.is_none()
+                && r.equities[0].closing.loan_to_value.is_none()
+        );
+        let mortgage = r.mortgages.iter().find(|a| a.id == "loan").unwrap();
+        assert_eq!(mortgage.closing_debt, Some(0.0));
+        assert_eq!(mortgage.reduction, Some(400.0));
+        assert!(mortgage.payoff_date.is_none());
+    }
+    #[test]
+    fn reports_split_partial_months_and_validate_date_boundaries() {
+        let db = report_db();
+        let r = query_financial_report(&db, "2026-08-20", "2026-10-15", false, today()).unwrap();
+        assert_eq!(r.months.len(), 3);
+        assert_eq!(r.months[0].start_date, "2026-08-20");
+        assert_eq!(r.months[0].end_date, "2026-08-31");
+        assert!(r.months[0].change.is_none());
+        assert_eq!(r.months[1].start_date, "2026-09-01");
+        assert_eq!(r.months[2].end_date, "2026-10-15");
+        for (a, b) in [
+            ("2026-02-30", "2026-10-15"),
+            ("2026-10-16", "2026-10-15"),
+            ("2026-10-01", "2026-10-18"),
+            ("2026-1-1", "2026-10-15"),
+        ] {
+            assert!(query_financial_report(&db, a, b, false, today()).is_err());
+        }
+        let leap = query_financial_report(&db, "2024-02-01", "2024-03-01", false, today()).unwrap();
+        assert_eq!(leap.months[0].end_date, "2024-02-29");
+    }
+    #[test]
+    fn reports_use_current_terms_for_payoff_and_surface_missing_terms() {
+        let db = report_db();
+        assert_eq!(
+            report(&db, false).mortgages[0].payoff_date.as_deref(),
+            Some("2027-04-30")
+        );
+        db.execute(
+            "UPDATE accounts SET repayment_amount=NULL WHERE id='loan'",
+            [],
+        )
+        .unwrap();
+        let r = report(&db, false);
+        assert!(r.mortgages[0].payoff_date.is_none());
+        assert!(r.mortgages[0]
+            .payoff_status
+            .as_ref()
+            .unwrap()
+            .contains("repayment amount"));
+    }
+    #[test]
+    fn reports_empty_database_has_no_fabricated_totals() {
+        let db = Connection::open_in_memory().unwrap();
+        init_db(&db);
+        for all in [false, true] {
+            let r = report(&db, all);
+            assert!(r.opening.net_worth.is_none() && r.closing.net_worth.is_none());
+            assert!(r.accounts.is_empty() && r.equities.is_empty() && r.mortgages.is_empty());
+        }
+    }
+    #[test]
+    fn reports_serialize_ui_fixture() {
+        let json = serde_json::to_string_pretty(&report(&report_db(), false)).unwrap();
+        assert!(json.contains("reconciliation_difference"));
+        // Optional local browser-test fixture containing only synthetic data.
+        if let Ok(path) = std::env::var("REPORT_FIXTURE_PATH") {
+            fs::write(path, json).unwrap();
+        }
     }
 }

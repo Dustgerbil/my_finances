@@ -1,5 +1,6 @@
+import WealthComparisonSettings from '../components/WealthComparisonSettings';
 import { useState, useEffect, useCallback } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { IPhoneSyncSettings } from "../sync";
@@ -7,6 +8,12 @@ import type { BackupSettings, DataHealth } from "../types";
 
 export default function Settings() {
   const navigate = useNavigate();
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#wealth-comparison') {
+      document.getElementById('wealth-comparison')?.scrollIntoView({ block: 'start' });
+    }
+  }, [hash]);
   const [appId, setAppId] = useState("");
   const [userToken, setUserToken] = useState("");
   const [saving, setSaving] = useState(false);
@@ -210,6 +217,8 @@ export default function Settings() {
           Manage accounts
         </button>
       </div>
+
+      <WealthComparisonSettings />
 
       <div className="card add-manual-form">
         <h3>Akahu Credentials</h3>

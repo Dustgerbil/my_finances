@@ -111,3 +111,47 @@ export interface DataHealth {
   value_count: number;
   pending_conflict_copies: number;
 }
+
+export interface ReportBalance { balance: number; recorded_date: string }
+export interface ReportTotals {
+  assets: ReportBalance | null;
+  debt: ReportBalance | null;
+  net_worth: ReportBalance | null;
+  missing_accounts: string[];
+}
+export interface ReportAccount {
+  account: Account;
+  is_retired: boolean;
+  opening: ReportBalance | null;
+  closing: ReportBalance | null;
+  change: number | null;
+}
+export interface ReportSeriesPoint { date: string; value: number | null }
+export interface ReportMortgage {
+  id: string; name: string;
+  opening_debt: number | null; closing_debt: number | null; reduction: number | null;
+  balance_date: string | null; interest_rate: number | null;
+  repayment_amount: number | null; repayment_frequency: number | null;
+  repayment_frequency_unit: string | null; rate_expiry: string | null;
+  payoff_date: string | null; payoff_status: string | null;
+}
+export interface ReportEquityValue {
+  valuation: ReportBalance | null; debt: number | null; equity: number | null;
+  equity_percent: number | null; loan_to_value: number | null;
+}
+export interface FinancialReport {
+  first_recorded_date: string | null;
+  start_date: string; end_date: string; opening_date: string; generated_date: string;
+  include_ignored: boolean;
+  opening: ReportTotals; closing: ReportTotals;
+  net_worth_change: number | null; comparable_change: number; reconciliation_difference: number | null;
+  accounts: ReportAccount[];
+  months: { start_date: string; end_date: string; opening: ReportTotals; closing: ReportTotals; change: number | null }[];
+  net_worth_history: ReportSeriesPoint[];
+  mortgages: ReportMortgage[];
+  mortgage_history: ReportSeriesPoint[];
+  equities: {
+    id: string; name: string; opening: ReportEquityValue; closing: ReportEquityValue;
+    change: number | null; liabilities: FinancingLiability[]; history: ReportSeriesPoint[];
+  }[];
+}
