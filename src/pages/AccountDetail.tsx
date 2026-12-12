@@ -1,3 +1,4 @@
+import AccountFreshness from "../components/AccountFreshness";
 import { useReadOnly } from "../sync";
 import { useState, useEffect, useCallback } from "react";
 import { useNavigate, useParams } from "react-router";
@@ -22,6 +23,7 @@ import BalanceDirection from "../components/BalanceDirection";
 import RetirementToggle from "../components/RetirementToggle";
 import LinkedAssets from "../components/LinkedAssets";
 import AssetLiabilities from "../components/AssetLiabilities";
+import CompositionChart from "../components/CompositionChart";
 
 type ChartRange = "1m" | "6m" | "1y" | "all";
 
@@ -31,6 +33,11 @@ const chartRanges: { value: ChartRange; label: string; months: number | null }[]
   { value: "1y", label: "1Y", months: 12 },
   { value: "all", label: "All", months: null },
 ];
+
+const formatShare = new Intl.NumberFormat("en-NZ", {
+  style: "percent",
+  maximumFractionDigits: 1,
+});
 
 function subtractMonths(dateString: string, months: number) {
   const date = new Date(`${dateString}T00:00:00`);
@@ -55,6 +62,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
   const readOnly = useReadOnly();
   const navigate = useNavigate();
   const [chartRange, setChartRange] = useState<ChartRange>("1y");
+  const [showBreakdown, setShowBreakdown] = useState(false);
   const [hoveredChartIndex, setHoveredChartIndex] = useState<number | null>(null);
 
   // Optional repayment details for accounts whose current balance is negative.
@@ -64,6 +72,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
   const [repaymentFrequencyUnit, setRepaymentFrequencyUnit] = useState<
     "days" | "weeks" | "months"
   >("months");
+  const [isFloating, setIsFloating] = useState(false);
   const [rateExpiry, setRateExpiry] = useState("");
   const [initialNextRepaymentDate, setInitialNextRepaymentDate] = useState("");
   const [editingRepayment, setEditingRepayment] = useState(false);
@@ -116,6 +125,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
     setRepaymentAmount(data.account.repayment_amount?.toString() ?? "");
     setRepaymentFrequency(data.account.repayment_frequency?.toString() ?? "");
     setRepaymentFrequencyUnit(data.account.repayment_frequency_unit ?? "months");
+    setIsFloating(data.account.is_floating);
     setRateExpiry(data.account.rate_expiry ?? "");
     setInitialNextRepaymentDate(
       data.next_repayment_date ?? data.account.initial_next_repayment_date ?? "",
@@ -127,9 +137,9 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
   }, [resetRepaymentDraft, editingRepayment]);
 
   const handleAddValue = async () => {
-    if (!id || !addValue) return;
+    if (!id || !addValue || adding || deleting) return;
     const balance = parseFloat(addValue);
-    if (isNaN(balance)) {
+    if (!Number.isFinite(balance)) {
       setAddStatus({ type: "error", message: "Please enter a valid number" });
       return;
     }
@@ -217,7 +227,8 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
           repayment_amount: parseOptionalNumber(repaymentAmount, "Repayment amount"),
           repayment_frequency: frequency,
           repayment_frequency_unit: frequency == null ? null : repaymentFrequencyUnit,
-          rate_expiry: rateExpiry || null,
+          is_floating: isFloating,
+          rate_expiry: isFloating ? null : rateExpiry || null,
           initial_next_repayment_date: repaymentDateAnchor,
         },
       });
@@ -345,6 +356,17 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
         <div className="chart-container">
           <div className="chart-header">
             <h3>Balance over time</h3>
+            <div className="chart-controls">
+            {data.composition && <div className="chart-range" role="group" aria-label="Chart view">
+              {([{ breakdown: false, label: "Balance" }, { breakdown: true, label: "Breakdown" }]).map(({ breakdown, label }) => (
+                <button key={String(label)} type="button"
+                  className={showBreakdown === breakdown ? "active" : ""}
+                  aria-pressed={showBreakdown === breakdown}
+                  onClick={() => { setShowBreakdown(breakdown); setHoveredChartIndex(null); }}>
+                  {label}
+                </button>
+              ))}
+            </div>}
             <div className="chart-range" aria-label="Chart date range">
               {chartRanges.map((range) => (
                 <button
@@ -352,13 +374,17 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
                   type="button"
                   className={chartRange === range.value ? "active" : ""}
                   aria-pressed={chartRange === range.value}
-                  onClick={() => setChartRange(range.value)}
+                  onClick={() => { setChartRange(range.value); setHoveredChartIndex(null); }}
                 >
                   {range.label}
                 </button>
               ))}
             </div>
+            </div>
           </div>
+          {showBreakdown && data.composition ? <CompositionChart
+            composition={data.composition} values={data.values} cutoffDate={cutoffDate}
+          /> : <>
           {hoveredChartPoint && (
             <div className="chart-hover-tooltip" role="status">
               <strong>{formatCurrency(hoveredChartPoint.balance)}</strong>
@@ -419,6 +445,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
               />
             </LineChart>
           </ResponsiveContainer>
+          </>}
         </div>
       ) : (
         <div className="empty-state">
@@ -443,6 +470,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
                 </span>
               )}
           </div>
+          {!data.account.id.startsWith("__") && (!data.account.is_manual || data.freshness) && <AccountFreshness freshness={data.freshness} combined={!showIndividual && !!data.asset_links?.linked_assets.length} showDownload />}
         </div>
         <div className="detail-stat">
           <div className="stat-label">Minimum</div>
@@ -463,6 +491,39 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
           )}
         </div>
       </div>
+
+      {data.account_type_breakdown && (
+        <section className="card account-type-breakdown" aria-labelledby="account-type-heading">
+          <h3 id="account-type-heading">
+            {data.account.id === "__assets_total__" ? "Assets by account type" : "Debt by account type"}
+          </h3>
+          {data.account_type_breakdown.length > 0 ? (
+            <>
+              <p className="calculation-note">Based on each account’s latest recorded balance.</p>
+              <ul className="account-type-bars">
+                {data.account_type_breakdown.map(({ account_type, amount, share }) => (
+                  <li key={account_type}>
+                    <div className="account-type-row">
+                      <strong>{formatAccountType(account_type) || "Uncategorised"}</strong>
+                      <span>{formatCurrency(amount)}</span>
+                      <span className="account-type-share">
+                        {share < 0.001 ? "<0.1%" : formatShare.format(share)}
+                      </span>
+                    </div>
+                    <div className="account-type-track" aria-hidden="true">
+                      <div style={{ width: `${share * 100}%` }} />
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p className="calculation-note">
+              {data.account.id === "__assets_total__" ? "No asset balances to show." : "No outstanding debt to show."}
+            </p>
+          )}
+        </section>
+      )}
 
       {/* Historical changes */}
       {changes.length > 0 && (
@@ -551,7 +612,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
 
             {!readOnly && editingRepayment && !data.account.id.startsWith("__") ? (
               <>
-                <p>All fields are optional. Complete all except rate expiry to calculate an estimate.</p>
+                <p>The estimate uses the interest rate, repayment amount, frequency and next payment date.</p>
                 <div className="repayment-form-grid">
                   <div className="form-group">
                     <label htmlFor="interestRate">Annual interest rate (%)</label>
@@ -614,11 +675,20 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
                     />
                   </div>
                   <div className="form-group">
+                    <label htmlFor="floatingRate">Floating rate</label>
+                    <label className="toggle">
+                      <input id="floatingRate" type="checkbox" checked={isFloating}
+                        onChange={(e) => setIsFloating(e.target.checked)} />
+                      <span className="slider" />
+                    </label>
+                  </div>
+                  <div className="form-group">
                     <label htmlFor="rateExpiry">Rate expiry</label>
                     <input
                       id="rateExpiry"
                       type="date"
-                      value={rateExpiry}
+                      disabled={isFloating}
+                      value={isFloating ? "" : rateExpiry}
                       onChange={(e) => setRateExpiry(e.target.value)}
                     />
                   </div>
@@ -690,7 +760,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
                     <div>
                       <span>Rate expiry</span>
                       <strong>
-                        {data.account.rate_expiry
+                        {data.account.is_floating ? "Floating (no expiry)" : data.account.rate_expiry
                           ? formatDate(data.account.rate_expiry)
                           : "—"}
                       </strong>
@@ -725,8 +795,7 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
 
       {data.asset_links && <LinkedAssets assetId={data.account.id} links={data.asset_links} readOnly={readOnly} onChanged={loadHistory} onEditingChange={setEditingAssets} />}
 
-      {/* Manual account: add value form */}
-      {!readOnly && data.account.is_manual && (
+      {!readOnly && !data.account.id.startsWith("__") && (
         <div className="card add-value-form">
           <div className="form-group">
             <label htmlFor="addValue">Add today's balance for this account</label>
@@ -739,15 +808,18 @@ function AccountDetailScreen({ id }: { id: string | undefined }) {
               onChange={(e) => setAddValue(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && handleAddValue()}
             />
+            {!data.account.is_manual && (
+              <p className="calculation-note">A new API balance will take over automatically.</p>
+            )}
           </div>
           <button
             className="btn btn-primary"
             onClick={handleAddValue}
-            disabled={adding || !addValue}
+            disabled={adding || deleting || !addValue}
           >
             {adding ? "Saving..." : "Save"}
           </button>
-          {(ownData?.values.length ?? 0) > 0 && (
+          {data.account.is_manual && (ownData?.values.length ?? 0) > 0 && (
             <button
               className="btn"
               onClick={handleDeleteLastValue}

@@ -1,3 +1,4 @@
+import AccountFreshness from "../components/AccountFreshness";
 import { useReadOnly } from "../sync";
 import { useCallback, useState } from "react";
 import { useNavigate } from "react-router";
@@ -36,7 +37,8 @@ export default function RetiredAccounts() {
                 <div className="account-institution">{item.account.institution}</div>
               {item.combined && <div className="account-date">{individualAssets[item.account.id] ? "This asset only" : `Combined · ${item.combined.account_count} accounts`}</div>}
                 <div className="account-balance">{item.latest_balance == null ? "—" : new Intl.NumberFormat("en-NZ", { style: "currency", currency: item.account.currency }).format(item.latest_balance)}</div>
-                {item.latest_date && <div className="account-date">As at {item.latest_date}</div>}
+                {item.latest_date && <div className="account-date">{item.account.is_manual ? "As at" : "Snapshot"} {item.latest_date}</div>}
+                {(!item.account.is_manual || item.freshness) && <AccountFreshness freshness={item.freshness} combined={!!item.combined && !individualAssets[item.account.id]} />}
               </button>
               {item.combined && <button className="btn btn-secondary asset-card-toggle" aria-pressed={!!individualAssets[item.account.id]}
                 onClick={() => setIndividualAssets(previous => ({ ...previous, [item.account.id]: !previous[item.account.id] }))}>

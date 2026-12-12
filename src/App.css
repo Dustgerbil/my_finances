@@ -687,6 +687,97 @@ body {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.composition-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 16px 0 10px;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8rem;
+}
+
+.composition-legend li { display: flex; align-items: center; gap: 6px; }
+.composition-legend i, .composition-tooltip i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.composition-legend .composition-total-key {
+  height: 0;
+  width: 16px;
+  border-top: 2px dashed var(--text);
+  border-radius: 0;
+}
+.composition-tooltip {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card-bg);
+  box-shadow: 0 4px 16px #0002;
+  font-size: 0.8rem;
+  max-width: min(420px, 78vw);
+  max-height: 300px;
+  overflow-y: auto;
+}
+.composition-tooltip-row { display: flex; justify-content: space-between; gap: 16px; margin-top: 6px; }
+.composition-tooltip-row > span:last-child { white-space: nowrap; }
+.composition-tooltip i { margin-right: 6px; }
+.composition-tooltip small { display: block; color: var(--text-secondary); margin-left: 16px; }
+.composition-tooltip-total { border-top: 1px solid var(--border); padding-top: 8px; }
+
+.account-type-breakdown {
+  margin: 16px 0;
+}
+
+.account-type-bars {
+  display: grid;
+  gap: 14px;
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+}
+
+.account-type-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(5ch, auto);
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-type-row strong {
+  overflow-wrap: anywhere;
+}
+
+.account-type-share {
+  color: var(--text-secondary);
+  text-align: right;
+}
+
+.account-type-track {
+  height: 6px;
+  margin-top: 5px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.account-type-track > div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
 }
 
 .chart-container h3 {
@@ -1252,3 +1343,13 @@ body {
 .linked-assets, .asset-view-controls { margin: 1rem 0; }
 .asset-card-toggle { margin-top: 0.5rem; width: 100%; }
 .asset-view-controls .repayment-details-header { flex-wrap: wrap; gap: 0.75rem; }
+.account-freshness {
+  margin-top: 0.4rem;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  font-weight: 400;
+}
+.account-freshness-older { color: #a45b14; }
+.account-download-time { color: var(--text-secondary); }
+.status-warning { background: #fff7e6; color: #82460b; border: 1px solid #ecd3a9; }

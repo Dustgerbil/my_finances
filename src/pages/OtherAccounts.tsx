@@ -1,3 +1,4 @@
+import AccountFreshness from "../components/AccountFreshness";
 import { useLiveData } from "../useLiveData";
 import { useCallback, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -77,9 +78,10 @@ export default function OtherAccounts() {
               </div>
               {item.latest_date && (
                 <div className="account-date">
-                  As at {formatDate(item.latest_date)}
+                  {item.account.is_manual ? "As at" : "Snapshot"} {formatDate(item.latest_date)}
                 </div>
               )}
+              {(!item.account.is_manual || item.freshness) && <AccountFreshness freshness={item.freshness} combined={!!item.combined && !individualAssets[item.account.id]} />}
               {item.combined && <button className="btn btn-secondary asset-card-toggle" aria-pressed={!!individualAssets[item.account.id]}
                 onClick={() => setIndividualAssets(previous => ({ ...previous, [item.account.id]: !previous[item.account.id] }))}>
                 {individualAssets[item.account.id] ? "Show combined assets" : "Show this asset only"}

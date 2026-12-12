@@ -126,7 +126,7 @@ function ReportContent({ report, section, printAll }: { report: FinancialReport;
           <h4>{item.name}</h4><dl>
             <div><dt>Saved rate</dt><dd>{percent(item.interest_rate)}</dd></div>
             <div><dt>Repayment</dt><dd>{money(item.repayment_amount)}{item.repayment_frequency && item.repayment_frequency_unit ? ` every ${item.repayment_frequency} ${item.repayment_frequency === 1 ? item.repayment_frequency_unit.replace(/s$/, "") : item.repayment_frequency_unit}` : ""}</dd></div>
-            <div><dt>Rate expiry</dt><dd>{dateLabel(item.rate_expiry)}</dd></div>
+            <div><dt>Rate expiry</dt><dd>{item.is_floating ? "Floating (no expiry)" : dateLabel(item.rate_expiry)}</dd></div>
             <div><dt>Estimated payoff</dt><dd>{item.payoff_date ? dateLabel(item.payoff_date) : "Unavailable"}</dd></div>
           </dl>{item.payoff_status && <p className="report-note">{item.payoff_status}</p>}
         </article>)}</div>

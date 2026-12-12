@@ -1,3 +1,5 @@
+import AccountFreshness from "../components/AccountFreshness";
+import { useAkahuRefresh } from "../useAkahuRefresh";
 import WealthComparison from "../components/WealthComparison";
 import { useReadOnly } from "../sync";
 import { useState, useEffect, useCallback, useRef } from "react";
@@ -49,11 +51,7 @@ function buildAccountMix(items: AccountSummary[]): AccountMixSlice[] {
 export default function Dashboard() {
   const readOnly = useReadOnly();
   const navigate = useNavigate();
-  const [fetching, setFetching] = useState(false);
-  const [status, setStatus] = useState<{
-    type: "loading" | "success" | "error";
-    message: string;
-  } | null>(null);
+  const { status, error: refreshError, start: startRefresh, busy: fetching } = useAkahuRefresh();
   const [hasCredentials, setHasCredentials] = useState<boolean | null>(null);
   const didAutofetch = useRef(false);
   const [today, setToday] = useState(() => new Date());
@@ -89,7 +87,7 @@ export default function Dashboard() {
     }));
     return { accounts, changes: Object.fromEntries(results) };
   }, []);
-  const { data, loading, error, refresh: loadAccounts } = useLiveData(readAccounts, fetching);
+  const { data, loading, error } = useLiveData(readAccounts);
   const accounts = data?.accounts ?? [];
   const changes = data?.changes ?? {};
 
@@ -106,41 +104,14 @@ export default function Dashboard() {
       if (enabled && !didAutofetch.current) {
         didAutofetch.current = true;
         const credsOk = await invoke<boolean>("has_akahu_credentials").catch(() => false);
-        if (credsOk) {
-          try {
-            const result = await invoke<string>("fetch_akahu_balances", {
-              force: false,
-            });
-            // Don't show "Already fetched today" during auto-fetch
-            if (result !== "Already fetched today") {
-              setStatus({ type: "success", message: result });
-              await loadAccounts();
-            }
-          } catch (err) {
-            setStatus({ type: "error", message: `Auto-fetch failed: ${err}` });
-          }
-        }
+        if (credsOk) await startRefresh(false);
       }
     };
     init();
     checkCredentials();
-  }, [checkCredentials, loadAccounts, readOnly]);
+  }, [checkCredentials, startRefresh, readOnly]);
 
-  const handleFetch = async () => {
-    setFetching(true);
-    setStatus({ type: "loading", message: "Refreshing from Akahu..." });
-    try {
-      const result = await invoke<string>("fetch_akahu_balances", {
-        force: true,
-      });
-      setStatus({ type: "success", message: result });
-      await loadAccounts();
-    } catch (err) {
-      setStatus({ type: "error", message: `Error: ${err}` });
-    } finally {
-      setFetching(false);
-    }
-  };
+  const handleFetch = () => void startRefresh(true);
 
   const formatCurrency = (val: number | null | undefined) => {
     if (val == null) return "—";
@@ -381,9 +352,10 @@ export default function Dashboard() {
             </div>
             {item.latest_date && (
               <div className="account-date">
-                As at {formatDate(item.latest_date)}
+                {item.account.is_manual && !raw.combined ? "As at" : "Snapshot"} {formatDate(item.latest_date)}
               </div>
             )}
+            {!isVirtual && (!item.account.is_manual || item.freshness) && <AccountFreshness freshness={item.freshness} combined={!!raw.combined} />}
             {cardChanges && cardChanges.length > 0 && (
               <div className="account-changes">
                 {cardChanges.map((ch) => {
@@ -443,7 +415,7 @@ export default function Dashboard() {
             onClick={handleFetch}
             disabled={fetching}
           >
-            {fetching ? "Refreshing..." : "Refresh now"}
+            {fetching ? (status?.phase === "refreshing" ? "Checking in background…" : "Downloading…") : "Refresh now"}
           </button>
           <button
             className="btn btn-secondary"
@@ -461,8 +433,9 @@ export default function Dashboard() {
         <NavLink to="/reports">Reports</NavLink>
       </nav>
 
-      {status && (
-        <div className={`status status-${status.type}`}>{status.message}</div>
+      {refreshError && <div className="status status-error" role="alert">{refreshError}</div>}
+      {status && status.phase !== "idle" && (
+        <div className={`status status-${status.phase === "error" ? "error" : status.phase === "warning" ? "warning" : fetching ? "loading" : "success"}`} role="status">{status.message}</div>
       )}
 
       {expiringRates.length > 0 && (

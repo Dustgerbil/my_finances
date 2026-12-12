@@ -173,7 +173,7 @@ graphs zig-zag vertically and look "stale". (See history fix, 2026-06-18.)
 
 | Command | Purpose |
 |---|---|
-| `fetch_akahu_balances` | Trigger Akahu refresh, fetch accounts, store NZD-only, recompute totals. `force=false` is once/day; `force=true` replaces today's snapshot. |
+| `fetch_akahu_balances` / `get_akahu_refresh_status` | Start or observe the native Akahu download/refresh task. `force=false` is once/day; `force=true` re-downloads cached data. |
 | `get_accounts_summary` | Cards data, incl. virtual accounts (`id LIKE '__'`). |
 | `get_other_accounts_summary` | Latest values for ignored real accounts only; excludes all virtual totals. |
 | `get_account_history` | Per-account values for the line chart. |
@@ -202,14 +202,11 @@ graphs zig-zag vertically and look "stale". (See history fix, 2026-06-18.)
 - **Autofetch:** when enabled, Dashboard auto-fetches once on first load if
   credentials exist (guarded by a `useRef` so it doesn't loop). This uses
   `force=false`; the always-visible manual "Refresh now" action uses
-  `force=true` to replace today's snapshot with current Akahu data. After the
-  Akahu refresh job completes, the backend polls `/v1/accounts` until each
-  refreshable NZD account's `refreshed.balance` timestamp is no more than 65
-  minutes old. If freshness cannot be verified within 30 seconds, it saves the
-  most recent account response instead of failing. If the refresh job itself
-  does not finish within 120 seconds, the app stops waiting, fetches the account
-  data Akahu currently has available, and identifies either fallback in the
-  success message.
+  `force=true` to re-download available Akahu data. A single native task saves
+  cached balances promptly, then checks provider updates in the background.
+  Freshness is shown per account; a stale provider never blocks other balances.
+  Before changing refresh, freshness labels, or mobile timestamp export, read
+  `docs/akahu-refresh.md` for the request bounds, cooldown, and regression checks.
 - **Max-balance ⭐ badge:** shown after the balance direction indicator on
   Dashboard cards and Account Detail's Current Value when the latest balance
   equals the all-time maximum. When no direction is shown, it sits directly

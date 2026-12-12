@@ -26,10 +26,10 @@ and never touches a third-party server.
 
 ## Features
 
-- **One-click balance refresh** — requests live balances from Akahu and verifies
-  their source refresh timestamps before storing the daily snapshot. If the
-  refresh job or balance-freshness check times out, it gracefully falls back to
-  the account data Akahu has available instead of failing the whole fetch.
+- **One-click balance refresh** — displays available Akahu balances promptly,
+  checks for provider updates in the background, and shows each account's source
+  freshness separately from download time. Slow providers do not hold up other
+  accounts. See [refresh behaviour](docs/akahu-refresh.md).
 - **Dashboard** — a card per account showing current balance, direction since
   the previous saved value, and 30/90/180/270/360-day change chips, plus virtual
   "Total", "Assets & Savings", and "Liabilities" sub-total cards. The same

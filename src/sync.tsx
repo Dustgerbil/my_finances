@@ -71,7 +71,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
             <strong>{busy ? "Checking iCloud Drive…" : status.message}</strong>
             {status.error && <p role="status">{status.error}</p>}
             {status.has_cache && <div className="sync-times">
-              <p>Last bank refresh: {dateLabel(status.source_updated_at)}</p>
+              <p>Last Akahu download: {dateLabel(status.source_updated_at)}</p>
               <p>Mac snapshot: {dateLabel(status.published_at)}</p>
               <p>Last synced: {dateLabel(status.last_sync_at)}</p>
             </div>}

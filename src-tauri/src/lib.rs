@@ -4,12 +4,12 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 #[cfg(not(target_os = "ios"))]
 use notify::Watcher;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
 #[cfg(not(target_os = "ios"))]
 use tauri_plugin_opener::OpenerExt;
@@ -55,6 +55,8 @@ pub struct Account {
     pub repayment_amount: Option<f64>,
     pub repayment_frequency: Option<u32>,
     pub repayment_frequency_unit: Option<String>,
+    #[serde(default)]
+    pub is_floating: bool,
     pub rate_expiry: Option<String>,
     pub initial_next_repayment_date: Option<String>,
 }
@@ -69,6 +71,7 @@ pub struct AccountValue {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CombinedAssetSummary {
+    pub freshness: Option<AccountFreshness>,
     pub account_count: usize,
     pub latest_balance: Option<f64>,
     pub previous_balance: Option<f64>,
@@ -85,6 +88,7 @@ pub struct AssetLinks {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AccountSummary {
+    pub freshness: Option<AccountFreshness>,
     pub combined: Option<CombinedAssetSummary>,
     pub is_retired: bool,
     pub account: Account,
@@ -96,6 +100,9 @@ pub struct AccountSummary {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AccountHistory {
+    pub freshness: Option<AccountFreshness>,
+    pub composition: Option<AccountComposition>,
+    pub account_type_breakdown: Option<Vec<AccountTypeShare>>,
     pub combined_financing: Option<AssetFinancing>,
     pub asset_links: Option<AssetLinks>,
     pub asset_financing: Option<AssetFinancing>,
@@ -111,6 +118,36 @@ pub struct AccountHistory {
     pub next_repayment_date: Option<String>,
     pub estimated_repayment_date: Option<String>,
     pub repayment_estimate_status: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AccountTypeShare {
+    pub account_type: String,
+    pub amount: f64,
+    pub share: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CompositionAccount {
+    pub id: String,
+    pub name: String,
+    pub colour_index: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CompositionPoint {
+    pub recorded_date: String,
+    pub balances: Vec<Option<f64>>,
+    pub source_dates: Vec<Option<String>>,
+    pub positive_total: f64,
+    pub negative_total: f64,
+    pub difference: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AccountComposition {
+    pub accounts: Vec<CompositionAccount>,
+    pub points: Vec<CompositionPoint>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -152,6 +189,8 @@ pub struct UpdateLiabilityRepaymentRequest {
     pub repayment_amount: Option<f64>,
     pub repayment_frequency: Option<u32>,
     pub repayment_frequency_unit: Option<String>,
+    #[serde(default)]
+    pub is_floating: bool,
     pub rate_expiry: Option<String>,
     pub initial_next_repayment_date: Option<String>,
 }
@@ -419,7 +458,8 @@ fn calculate_liabilities_total_repayment_dates(
         "SELECT a.id, a.name, a.type, a.institution, a.currency, a.is_manual, a.is_ignored,
                 a.interest_rate, a.repayment_amount, a.repayment_frequency,
                 a.repayment_frequency_unit, a.rate_expiry, a.initial_next_repayment_date,
-                av.balance
+                av.balance,
+                EXISTS(SELECT 1 FROM settings WHERE key = 'floating_rate:' || a.id AND value = 'true')
          FROM accounts a
          JOIN (
              SELECT account_id, balance
@@ -454,6 +494,7 @@ fn calculate_liabilities_total_repayment_dates(
                     repayment_amount: row.get(8)?,
                     repayment_frequency: row.get(9)?,
                     repayment_frequency_unit: row.get(10)?,
+                    is_floating: row.get(14)?,
                     rate_expiry: row.get(11)?,
                     initial_next_repayment_date: row.get(12)?,
                 },
@@ -669,6 +710,13 @@ fn merge_one_conflict(
     ]
     .iter()
     .all(|column| other_account_columns.iter().any(|other| other == column));
+    // An existing fixed expiry takes precedence over an incoming floating flag.
+    conn.execute(
+        "INSERT OR IGNORE INTO settings SELECT key, value FROM other.settings AS incoming
+         WHERE key GLOB 'floating_rate:*' AND NOT EXISTS (
+             SELECT 1 FROM accounts WHERE incoming.key = 'floating_rate:' || id AND rate_expiry IS NOT NULL)",
+        [],
+    )?;
     if has_repayment_columns {
         conn.execute(
             "INSERT OR IGNORE INTO accounts
@@ -736,10 +784,15 @@ fn merge_one_conflict(
 
     // settings: union by key, keep live on collision.
     conn.execute(
-        "INSERT OR IGNORE INTO settings SELECT key, value FROM other.settings",
+        "INSERT OR IGNORE INTO settings SELECT key, value FROM other.settings WHERE key NOT GLOB 'floating_rate:*'",
         [],
     )?;
 
+    conn.execute(
+        "UPDATE accounts SET rate_expiry = NULL WHERE rate_expiry IS NOT NULL AND EXISTS
+         (SELECT 1 FROM settings WHERE key = 'floating_rate:' || accounts.id AND value = 'true')",
+        [],
+    )?;
     conn.execute("DETACH DATABASE other", [])?;
     Ok(())
 }
@@ -872,7 +925,6 @@ fn get_akahu_headers() -> Result<(String, String), String> {
 struct AkahuApiResponse<T> {
     success: bool,
     items: Option<Vec<T>>,
-    item: Option<T>,
     message: Option<String>,
 }
 
@@ -911,176 +963,236 @@ struct AkahuRefreshed {
     balance: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct AkahuRefreshItem {
-    #[serde(rename = "_id")]
-    id: String,
-    status: Option<String>,
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct AccountFreshness {
+    pub source_updated_at: Option<String>,
+    pub downloaded_at: Option<String>,
+    pub status: String,
 }
 
-async fn trigger_akahu_refresh(app_id: &str, user_token: &str) -> Result<Option<String>, String> {
-    let client = reqwest::Client::new();
-    let resp = client
-        .post("https://api.akahu.io/v1/refresh")
-        .header("Authorization", format!("Bearer {}", user_token))
-        .header("X-Akahu-Id", app_id)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error triggering refresh: {}", e))?;
-
-    // Check HTTP status first
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read refresh response: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!(
-            "Akahu refresh returned HTTP {}: {}",
-            status.as_u16(),
-            truncate_str(&body_text, 200)
-        ));
-    }
-
-    let data: AkahuApiResponse<AkahuRefreshItem> =
-        serde_json::from_str(&body_text).map_err(|e| {
-            format!(
-                "Failed to parse refresh response: {}. Body: {}",
-                e,
-                truncate_str(&body_text, 200)
-            )
-        })?;
-
-    if !data.success {
-        return Err(data.message.unwrap_or_else(|| "Unknown error".to_string()));
-    }
-
-    // A request may return no job when Akahu decides there is nothing to do.
-    // The caller still validates the account balance timestamps before saving.
-    Ok(data.item.map(|r| r.id))
+#[derive(Debug, Serialize, Clone, Copy, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum AkahuRefreshPhase {
+    #[default]
+    Idle,
+    Downloading,
+    Refreshing,
+    Complete,
+    Warning,
+    Error,
 }
 
-async fn wait_for_refresh(
-    app_id: &str,
-    user_token: &str,
-    refresh_id: &str,
-    timeout_secs: u64,
-) -> Result<bool, String> {
-    let client = reqwest::Client::new();
-    let start = std::time::Instant::now();
+#[derive(Debug, Serialize, Clone, Default)]
+struct AkahuRefreshStatus {
+    revision: u64,
+    phase: AkahuRefreshPhase,
+    message: String,
+}
 
-    loop {
-        if start.elapsed().as_secs() >= timeout_secs {
-            return Ok(false);
-        }
+#[derive(Default)]
+struct AkahuRefreshState {
+    operation: Arc<tokio::sync::Mutex<()>>,
+    status: Mutex<AkahuRefreshStatus>,
+}
 
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+struct AkahuClient {
+    http: reqwest::Client,
+    base_url: String,
+    app_id: String,
+    user_token: String,
+}
 
-        let resp = client
-            .get(format!("https://api.akahu.io/v1/refresh/{}", refresh_id))
-            .header("Authorization", format!("Bearer {}", user_token))
-            .header("X-Akahu-Id", app_id)
+impl AkahuClient {
+    fn new(app_id: String, user_token: String) -> Result<Self, String> {
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|e| e.to_string())?,
+            base_url: "https://api.akahu.io/v1".into(),
+            app_id,
+            user_token,
+        })
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<AkahuApiResponse<T>, String> {
+        let response = self
+            .http
+            .request(method, format!("{}{path}", self.base_url))
+            .bearer_auth(&self.user_token)
+            .header("X-Akahu-Id", &self.app_id)
             .header("Accept", "application/json")
             .send()
             .await
-            .map_err(|e| format!("HTTP error checking refresh: {}", e))?;
-
-        let status = resp.status();
-        let body_text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read refresh status: {}", e))?;
-
+            .map_err(akahu_http_error)?;
+        let status = response.status();
+        // The reqwest total timeout also bounds reading the response body.
+        let body = response.text().await.map_err(akahu_http_error)?;
         if !status.is_success() {
             return Err(format!(
-                "Refresh status HTTP {}: {}",
-                status.as_u16(),
-                truncate_str(&body_text, 200)
+                "Akahu returned HTTP {} for {path}",
+                status.as_u16()
             ));
         }
-
-        let data: AkahuApiResponse<AkahuRefreshItem> =
-            serde_json::from_str(&body_text).map_err(|e| {
-                format!(
-                    "Failed to parse refresh status: {}. Body: {}",
-                    e,
-                    truncate_str(&body_text, 200)
-                )
-            })?;
-
+        let data: AkahuApiResponse<T> = serde_json::from_str(&body)
+            .map_err(|_| format!("Akahu returned an invalid response for {path}"))?;
         if !data.success {
-            return Err(data.message.unwrap_or_else(|| "Unknown error".to_string()));
+            return Err(format!(
+                "Akahu: {}",
+                data.message.unwrap_or_else(|| "request failed".into())
+            ));
         }
+        Ok(data)
+    }
 
-        match data.item.and_then(|r| r.status) {
-            Some(ref status) if status == "COMPLETED" => return Ok(true),
-            Some(ref status) if status == "ERROR" => {
-                return Err("Refresh failed with error".to_string())
-            }
-            _ => {} // still in progress, loop
-        }
+    async fn accounts(&self) -> Result<Vec<AkahuAccount>, String> {
+        self.request(reqwest::Method::GET, "/accounts")
+            .await?
+            .items
+            .ok_or_else(|| "Akahu accounts response did not contain an accounts list".into())
+    }
+
+    async fn refresh(&self) -> Result<(), String> {
+        self.request::<serde_json::Value>(reqwest::Method::POST, "/refresh")
+            .await?;
+        // This is an asynchronous acknowledgement, not proof that balances changed.
+        Ok(())
     }
 }
 
-async fn wait_for_refresh_with_timeout<F>(
-    refresh_wait: F,
-    timeout_secs: u64,
-) -> Result<bool, String>
-where
-    F: std::future::Future<Output = Result<bool, String>>,
-{
-    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), refresh_wait).await {
-        Ok(result) => result,
-        Err(_) => Ok(false),
+fn akahu_http_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "Akahu request timed out".into()
+    } else {
+        "Could not connect to Akahu. Check your connection and try again.".into()
     }
-}
-
-async fn fetch_akahu_accounts(app_id: &str, user_token: &str) -> Result<Vec<AkahuAccount>, String> {
-    let client = reqwest::Client::new();
-    let resp = client
-        .get("https://api.akahu.io/v1/accounts")
-        .header("Authorization", format!("Bearer {}", user_token))
-        .header("X-Akahu-Id", app_id)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("HTTP error fetching accounts: {}", e))?;
-
-    let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read accounts response: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!(
-            "Akahu accounts returned HTTP {}: {}",
-            status.as_u16(),
-            truncate_str(&body_text, 200)
-        ));
-    }
-
-    let data: AkahuApiResponse<AkahuAccount> = serde_json::from_str(&body_text).map_err(|e| {
-        format!(
-            "Failed to parse accounts response: {}. Body: {}",
-            e,
-            truncate_str(&body_text, 200)
-        )
-    })?;
-
-    if !data.success {
-        return Err(data.message.unwrap_or_else(|| "Unknown error".to_string()));
-    }
-
-    Ok(data.items.unwrap_or_default())
 }
 
 const MAX_ACCEPTABLE_BALANCE_AGE_MINUTES: i64 = 65;
-const REFRESH_JOB_TIMEOUT_SECS: u64 = 120;
-const ACCOUNT_FRESHNESS_TIMEOUT_SECS: u64 = 30;
-const ACCOUNT_FRESHNESS_POLL_SECS: u64 = 3;
+
+struct AkahuRefreshPolicy {
+    poll_for: std::time::Duration,
+    poll_interval: std::time::Duration,
+}
+
+impl Default for AkahuRefreshPolicy {
+    fn default() -> Self {
+        Self {
+            poll_for: std::time::Duration::from_secs(120),
+            poll_interval: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
+fn akahu_download_summary(accounts: &[AkahuAccount]) -> (AkahuRefreshPhase, String) {
+    let count = accounts
+        .iter()
+        .filter(|a| {
+            is_nzd_account(a)
+                && is_refreshable_account(a)
+                && a.balance
+                    .as_ref()
+                    .and_then(|b| b.current)
+                    .is_some_and(f64::is_finite)
+        })
+        .count();
+    let older = balance_freshness_issues(
+        accounts,
+        Utc::now(),
+        Duration::minutes(MAX_ACCEPTABLE_BALANCE_AGE_MINUTES),
+    )
+    .len();
+    let unavailable = accounts
+        .iter()
+        .filter(|a| {
+            is_nzd_account(a)
+                && is_refreshable_account(a)
+                && !a
+                    .balance
+                    .as_ref()
+                    .and_then(|b| b.current)
+                    .is_some_and(f64::is_finite)
+        })
+        .count();
+    let mut message = format!("Downloaded {count} NZD account balances.");
+    if older > 0 {
+        message.push_str(&format!(
+            " {older} still have older or unknown source times; available balances are shown."
+        ));
+    }
+    if unavailable > 0 {
+        message.push_str(&format!(
+            " {unavailable} balances are unavailable; saved values were kept."
+        ));
+    }
+    (
+        if older + unavailable > 0 {
+            AkahuRefreshPhase::Warning
+        } else {
+            AkahuRefreshPhase::Complete
+        },
+        message,
+    )
+}
+
+// Callbacks keep network orchestration independent of Tauri and SQLite. Every
+// successful read is saved before any further network wait, even if one provider
+// stays stale. The same path is exercised by local HTTP regression tests.
+async fn run_akahu_refresh(
+    client: &AkahuClient,
+    policy: AkahuRefreshPolicy,
+    mut save: impl FnMut(&[AkahuAccount]) -> Result<(), String>,
+    mut reserve_refresh: impl FnMut() -> Result<bool, String>,
+    mut progress: impl FnMut(String),
+) -> Result<(AkahuRefreshPhase, String), String> {
+    let mut accounts = client.accounts().await?;
+    save(&accounts)?;
+    if balance_freshness_issues(&accounts, Utc::now(), Duration::minutes(60)).is_empty() {
+        return Ok(akahu_download_summary(&accounts));
+    }
+    if !reserve_refresh()? {
+        let (phase, mut message) = akahu_download_summary(&accounts);
+        message.push_str(" Provider refreshes are limited to once an hour.");
+        return Ok((phase, message));
+    }
+    progress("Available balances loaded. Checking for provider updates in the background…".into());
+    client.refresh().await.map_err(|e| {
+        format!("Available balances were saved, but the provider refresh failed: {e}")
+    })?;
+    let deadline = tokio::time::Instant::now() + policy.poll_for;
+    loop {
+        if tokio::time::Instant::now() + policy.poll_interval >= deadline {
+            break;
+        }
+        tokio::time::sleep(policy.poll_interval).await;
+        let response = tokio::time::timeout_at(deadline, client.accounts()).await;
+        accounts = match response {
+            Ok(Ok(accounts)) => accounts,
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "Available balances were saved, but checking for updates failed: {error}"
+                ))
+            }
+            Err(_) => break,
+        };
+        save(&accounts)?;
+        if balance_freshness_issues(
+            &accounts,
+            Utc::now(),
+            Duration::minutes(MAX_ACCEPTABLE_BALANCE_AGE_MINUTES),
+        )
+        .is_empty()
+        {
+            break;
+        }
+    }
+    Ok(akahu_download_summary(&accounts))
+}
 
 fn is_nzd_account(account: &AkahuAccount) -> bool {
     account
@@ -1131,37 +1243,6 @@ fn balance_freshness_issues(
         .collect()
 }
 
-async fn fetch_fresh_akahu_accounts(
-    app_id: &str,
-    user_token: &str,
-    timeout_secs: u64,
-) -> Result<(Vec<AkahuAccount>, bool), String> {
-    let started = std::time::Instant::now();
-    let maximum_age = Duration::minutes(MAX_ACCEPTABLE_BALANCE_AGE_MINUTES);
-
-    loop {
-        let accounts = fetch_akahu_accounts(app_id, user_token).await?;
-        let issues = balance_freshness_issues(&accounts, Utc::now(), maximum_age);
-        if issues.is_empty() {
-            return Ok((accounts, false));
-        }
-
-        if started.elapsed().as_secs() >= timeout_secs {
-            return Ok((accounts, true));
-        }
-
-        tokio::time::sleep(std::time::Duration::from_secs(ACCOUNT_FRESHNESS_POLL_SECS)).await;
-    }
-}
-
-fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len])
-    }
-}
-
 fn previous_stored_balance(values: &[AccountValue]) -> Option<f64> {
     values.iter().rev().nth(1).map(|value| value.balance)
 }
@@ -1170,143 +1251,261 @@ fn previous_stored_balance(values: &[AccountValue]) -> Option<f64> {
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-async fn fetch_akahu_balances(state: State<'_, AppState>, force: bool) -> Result<String, String> {
-    let (app_id, user_token) = get_akahu_headers()?;
+fn account_freshness(db: &Connection, id: &str) -> Result<Option<AccountFreshness>, String> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            [format!("akahu_freshness:{id}")],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    value
+        .map(|value| serde_json::from_str(&value).map_err(|e| e.to_string()))
+        .transpose()
+}
 
-    // Automatic fetches remain once per day. A user-requested forced refresh
-    // bypasses this guard, then replaces today's values via the daily upserts
-    // below so account history still contains at most one row per day.
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    if !force {
-        let already_fetched = with_db_ro(&state, |db| {
-            let already: bool = db
-                .query_row(
-                    "SELECT COUNT(*) > 0 FROM fetch_log WHERE fetched_at = ?1",
-                    rusqlite::params![today],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            Ok(already)
-        })?;
-        if already_fetched {
-            return Ok("Already fetched today".to_string());
-        }
+fn save_account_freshness(
+    db: &Connection,
+    id: &str,
+    freshness: &AccountFreshness,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+        rusqlite::params![
+            format!("akahu_freshness:{id}"),
+            serde_json::to_string(freshness).map_err(|e| e.to_string())?
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn reserve_akahu_refresh(db: &Connection, now: DateTime<Utc>) -> Result<bool, String> {
+    let previous: Option<String> = db
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'akahu_last_refresh_attempt'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if previous
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .is_some_and(|previous| now.signed_duration_since(previous) < Duration::hours(1))
+    {
+        return Ok(false);
     }
+    // Reserve before POST: a timed-out request may already have reached Akahu.
+    db.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('akahu_last_refresh_attempt', ?1)",
+        [now.to_rfc3339()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
-    // Trigger and wait when Akahu creates a refresh job. Bound the whole wait,
-    // including an individual status request that stalls. A timeout is not a
-    // failed fetch: fall back to the account data Akahu currently has cached.
-    // Explicit refresh errors still fail so they are not silently hidden.
-    let refresh_timed_out =
-        if let Some(refresh_id) = trigger_akahu_refresh(&app_id, &user_token).await? {
-            !wait_for_refresh_with_timeout(
-                wait_for_refresh(&app_id, &user_token, &refresh_id, REFRESH_JOB_TIMEOUT_SECS),
-                REFRESH_JOB_TIMEOUT_SECS,
+fn persist_akahu_accounts(
+    db: &Connection,
+    accounts: &[AkahuAccount],
+    now: DateTime<Utc>,
+) -> Result<usize, String> {
+    let today = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let mut saved = 0;
+    for account in accounts.iter().filter(|a| is_nzd_account(a)) {
+        let previous = account_freshness(&tx, &account.id)?;
+        let balance = account
+            .balance
+            .as_ref()
+            .and_then(|b| b.current)
+            .filter(|b| b.is_finite());
+        if !is_refreshable_account(account) || balance.is_none() {
+            let mut freshness = previous.unwrap_or(AccountFreshness {
+                source_updated_at: None,
+                downloaded_at: None,
+                status: String::new(),
+            });
+            freshness.status = if is_refreshable_account(account) {
+                "BALANCE_UNAVAILABLE"
+            } else {
+                "INACTIVE"
+            }
+            .into();
+            save_account_freshness(&tx, &account.id, &freshness)?;
+            continue;
+        }
+        let source = account
+            .refreshed
+            .as_ref()
+            .and_then(|r| r.balance.as_ref())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let previous_source = previous
+            .as_ref()
+            .and_then(|f| f.source_updated_at.as_ref())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        if previous_source.is_some() && source < previous_source {
+            // Keep the matching value and source time together when a late
+            // response is older, or when a previously known time goes missing.
+            if source.is_none() {
+                let mut freshness = previous.unwrap();
+                freshness.status = "TIMESTAMP_UNAVAILABLE".into();
+                save_account_freshness(&tx, &account.id, &freshness)?;
+            }
+            continue;
+        }
+        let balance = balance.unwrap();
+        let manual_key = format!("akahu_manual_balance:{}", account.id);
+        let manual_baseline: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1 AND value != ''",
+                [&manual_key],
+                |row| row.get(0),
             )
-            .await?
-        } else {
-            false
-        };
-
-    // Akahu serves account reads from its cache, and a completed refresh job can
-    // become visible there asynchronously. Poll until every refreshable NZD
-    // account has a recent source balance timestamp. A Personal App's manual
-    // refresh rest period is one hour; the extra five minutes avoids rejecting
-    // a just-within-window result due to clock or request latency. If freshness
-    // cannot be verified before the timeout, save the most recent account
-    // response instead of failing the fetch. When the refresh job itself timed
-    // out, skip this second wait and fetch whatever data is available once.
-    let (accounts, freshness_timed_out) = if refresh_timed_out {
-        (fetch_akahu_accounts(&app_id, &user_token).await?, false)
-    } else {
-        fetch_fresh_akahu_accounts(&app_id, &user_token, ACCOUNT_FRESHNESS_TIMEOUT_SECS).await?
-    };
-    let fetched_at = Utc::now().to_rfc3339();
-
-    // Filter to refreshable NZD accounts. Inactive accounts remain in history
-    // at their last known value instead of receiving a misleading new daily
-    // snapshot that Akahu can no longer refresh.
-    let nzd_accounts: Vec<&AkahuAccount> = accounts
-        .iter()
-        .filter(|account| is_nzd_account(account) && is_refreshable_account(account))
-        .collect();
-
-    // Save to database (tight write critical section; no lock held during the network above).
-    with_db_rw(&state, |db| {
-        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        for acc in &nzd_accounts {
-            let inst_name = acc
-                .connection
-                .as_ref()
-                .and_then(|c| c.institution.as_ref())
-                .and_then(|i| i.name.as_deref())
-                .or_else(|| acc.connection.as_ref().and_then(|c| c.name.as_deref()))
-                .unwrap_or("Unknown");
-
-            let acc_type = acc.account_type.as_deref().unwrap_or("Unknown");
-            let balance = acc.balance.as_ref().and_then(|b| b.current).unwrap_or(0.0);
-
-            // Upsert account
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(baseline) = manual_baseline {
+            let has_new_balance = if previous_source.is_some() {
+                source > previous_source
+            } else {
+                // Older databases and some providers have no source timestamp.
+                // Compare against the balance from before the first manual entry.
+                let previous_balance: Option<f64> =
+                    serde_json::from_str(&baseline).map_err(|e| e.to_string())?;
+                previous_balance != Some(balance)
+            };
+            if !has_new_balance {
+                continue;
+            }
+            // Keep an explicit cleared value so a conflict-copy merge cannot
+            // reintroduce an older pending override when the live key is absent.
             tx.execute(
-                "INSERT INTO accounts (id, name, type, institution, currency, is_manual, is_ignored)
-                 VALUES (?1, ?2, ?3, ?4, 'NZD', 0, 0)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    type = excluded.type,
-                    institution = excluded.institution
-                 ",
-                rusqlite::params![acc.id, acc.name, acc_type, inst_name],
+                "UPDATE settings SET value = '' WHERE key = ?1",
+                [&manual_key],
             )
             .map_err(|e| e.to_string())?;
-
-            // Upsert today's account value (idempotent per (account, day)) so a
-            // same-day re-fetch on another machine overwrites rather than
-            // duplicating — keeps the merge lossless even without a lock.
-            upsert_daily_account_value(&tx, &acc.id, balance, &today).map_err(|e| e.to_string())?;
         }
-
-        // ---- Virtual total account ----
-        recompute_total(&tx, &today).map_err(|e| e.to_string())?;
-        // ---- End virtual total ----
-
-        // Log the fetch (idempotent: same-day re-fetch on another machine
-        // must not add a duplicate fetch_log row, which would make the
-        // fetch-log UNION merge misbehave).
-        tx.execute(
-            "DELETE FROM fetch_log WHERE fetched_at = ?1",
-            rusqlite::params![today],
-        )
-        .map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO fetch_log (fetched_at) VALUES (?1)",
-            rusqlite::params![today],
-        )
-        .map_err(|e| e.to_string())?;
-        // Keep the precise completion time separately: fetch_log deliberately
-        // remains date-only because it enforces the once-per-day behavior.
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES ('last_fetch_at', ?1)",
-            rusqlite::params![fetched_at],
-        )
-        .map_err(|e| e.to_string())?;
-
-        tx.commit().map_err(|e| e.to_string())
-    })?;
-
-    if refresh_timed_out {
-        Ok(format!(
-            "Akahu refresh timed out; fetched {} NZD accounts from available data",
-            nzd_accounts.len()
-        ))
-    } else if freshness_timed_out {
-        Ok(format!(
-            "Akahu balance freshness check timed out; fetched {} NZD accounts from available data",
-            nzd_accounts.len()
-        ))
-    } else {
-        Ok(format!("Fetched {} NZD accounts", nzd_accounts.len()))
+        let institution = account
+            .connection
+            .as_ref()
+            .and_then(|c| c.institution.as_ref())
+            .and_then(|i| i.name.as_deref())
+            .or_else(|| account.connection.as_ref().and_then(|c| c.name.as_deref()))
+            .unwrap_or("Unknown");
+        tx.execute("INSERT INTO accounts (id,name,type,institution,currency,is_manual,is_ignored)
+            VALUES (?1,?2,?3,?4,'NZD',0,0) ON CONFLICT(id) DO UPDATE SET name=excluded.name,type=excluded.type,institution=excluded.institution",
+            rusqlite::params![account.id, account.name, account.account_type.as_deref().unwrap_or("Unknown"), institution]).map_err(|e| e.to_string())?;
+        upsert_daily_account_value(&tx, &account.id, balance, &today).map_err(|e| e.to_string())?;
+        save_account_freshness(
+            &tx,
+            &account.id,
+            &AccountFreshness {
+                source_updated_at: source.map(|d| d.to_rfc3339()),
+                downloaded_at: Some(now.to_rfc3339()),
+                status: account.status.clone().unwrap_or_else(|| "UNKNOWN".into()),
+            },
+        )?;
+        saved += 1;
     }
+    if saved > 0 {
+        recompute_total(&tx, &today).map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM fetch_log WHERE fetched_at = ?1", [&today])
+            .map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO fetch_log (fetched_at) VALUES (?1)", [&today])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key,value) VALUES ('last_fetch_at',?1)",
+            [now.to_rfc3339()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(saved)
+}
+
+fn set_akahu_refresh_status(
+    app: &tauri::AppHandle,
+    phase: AkahuRefreshPhase,
+    message: String,
+) -> AkahuRefreshStatus {
+    let state = app.state::<AkahuRefreshState>();
+    let mut status = state.status.lock().unwrap();
+    status.revision += 1;
+    status.phase = phase;
+    status.message = message;
+    let result = status.clone();
+    let _ = app.emit("akahu-refresh-status", &result);
+    result
+}
+
+#[tauri::command]
+fn get_akahu_refresh_status(state: State<'_, AkahuRefreshState>) -> AkahuRefreshStatus {
+    state.status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn fetch_akahu_balances(
+    app: tauri::AppHandle,
+    force: bool,
+) -> Result<AkahuRefreshStatus, String> {
+    let refresh = app.state::<AkahuRefreshState>();
+    let Ok(guard) = refresh.operation.clone().try_lock_owned() else {
+        return Ok(refresh.status.lock().unwrap().clone());
+    };
+    let state = app.state::<AppState>();
+    if !force
+        && with_db_ro(&state, |db| {
+            db.query_row(
+                "SELECT COUNT(*) > 0 FROM fetch_log WHERE fetched_at = ?1",
+                [Local::now().format("%Y-%m-%d").to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())
+        })?
+    {
+        return Ok(refresh.status.lock().unwrap().clone());
+    }
+    let (app_id, user_token) = get_akahu_headers()?;
+    let client = AkahuClient::new(app_id, user_token)?;
+    let initial = set_akahu_refresh_status(
+        &app,
+        AkahuRefreshPhase::Downloading,
+        "Downloading available balances…".into(),
+    );
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        let result = run_akahu_refresh(
+            &client,
+            AkahuRefreshPolicy::default(),
+            |accounts| {
+                with_db_rw(&app.state::<AppState>(), |db| {
+                    persist_akahu_accounts(db, accounts, Utc::now())
+                })?;
+                let _ = app.emit("db-changed", ());
+                Ok(())
+            },
+            || {
+                with_db_rw(&app.state::<AppState>(), |db| {
+                    reserve_akahu_refresh(db, Utc::now())
+                })
+            },
+            |message| {
+                set_akahu_refresh_status(&app, AkahuRefreshPhase::Refreshing, message);
+            },
+        )
+        .await;
+        match result {
+            Ok((phase, message)) => {
+                set_akahu_refresh_status(&app, phase, message);
+            }
+            Err(error) => {
+                set_akahu_refresh_status(&app, AkahuRefreshPhase::Error, error);
+            }
+        }
+    });
+    Ok(initial)
 }
 
 fn query_accounts_summary(
@@ -1329,7 +1528,8 @@ fn query_accounts_summary(
                          WHERE account_id = a.id
                          ORDER BY recorded_date DESC, id DESC
                          LIMIT 1 OFFSET 1) AS previous_balance,
-                        EXISTS(SELECT 1 FROM settings WHERE key = 'retired_account:' || a.id AND value = 'true')
+                        EXISTS(SELECT 1 FROM settings WHERE key = 'retired_account:' || a.id AND value = 'true'),
+                        EXISTS(SELECT 1 FROM settings WHERE key = 'floating_rate:' || a.id AND value = 'true')
                  FROM accounts a
                  LEFT JOIN (
                      SELECT account_id, balance, recorded_date
@@ -1352,9 +1552,10 @@ fn query_accounts_summary(
     );
     let mut stmt = db.prepare(&query).map_err(|e| e.to_string())?;
 
-    let summaries = stmt
+    let mut summaries = stmt
         .query_map([], |row| {
             Ok(AccountSummary {
+                freshness: None,
                 combined: None,
                 account: Account {
                     id: row.get(0)?,
@@ -1368,6 +1569,7 @@ fn query_accounts_summary(
                     repayment_amount: row.get(8)?,
                     repayment_frequency: row.get(9)?,
                     repayment_frequency_unit: row.get(10)?,
+                    is_floating: row.get(18)?,
                     rate_expiry: row.get(11)?,
                     initial_next_repayment_date: row.get(12)?,
                 },
@@ -1382,6 +1584,9 @@ fn query_accounts_summary(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
+    for item in &mut summaries {
+        item.freshness = account_freshness(db, &item.account.id)?;
+    }
     Ok(summaries)
 }
 
@@ -1434,6 +1639,7 @@ struct ReportMortgage {
     repayment_amount: Option<f64>,
     repayment_frequency: Option<u32>,
     repayment_frequency_unit: Option<String>,
+    is_floating: bool,
     rate_expiry: Option<String>,
     payoff_date: Option<String>,
     payoff_status: Option<String>,
@@ -1753,6 +1959,7 @@ fn query_financial_report(
                 repayment_amount: a.repayment_amount,
                 repayment_frequency: a.repayment_frequency,
                 repayment_frequency_unit: a.repayment_frequency_unit.clone(),
+                is_floating: a.is_floating,
                 rate_expiry: a.rate_expiry.clone(),
                 payoff_date,
                 payoff_status,
@@ -2137,6 +2344,7 @@ fn query_display_summaries(
         }
         let values = query_account_values(db, &item.account.id, true)?;
         item.combined = Some(CombinedAssetSummary {
+            freshness: account_group_freshness(db, &ids)?,
             account_count: ids.len(),
             latest_balance: values.last().map(|v| v.balance),
             previous_balance: previous_stored_balance(&values),
@@ -2145,6 +2353,51 @@ fn query_display_summaries(
         });
     }
     Ok(summaries)
+}
+
+fn account_group_freshness(
+    db: &Connection,
+    ids: &[String],
+) -> Result<Option<AccountFreshness>, String> {
+    let mut sources = Vec::new();
+    for id in ids {
+        let manual: bool = db
+            .query_row(
+                "SELECT is_manual != 0 FROM accounts WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !manual && !id.starts_with("__") {
+            sources.push(account_freshness(db, id)?.unwrap_or(AccountFreshness {
+                source_updated_at: None,
+                downloaded_at: None,
+                status: "UNKNOWN".into(),
+            }));
+        }
+    }
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AccountFreshness {
+        // Option ordering intentionally keeps unknown times visible rather than
+        // claiming the group is as fresh as its known members.
+        source_updated_at: sources
+            .iter()
+            .map(|s| s.source_updated_at.clone())
+            .min()
+            .flatten(),
+        downloaded_at: sources
+            .iter()
+            .map(|s| s.downloaded_at.clone())
+            .min()
+            .flatten(),
+        status: sources
+            .iter()
+            .find(|s| s.status != "ACTIVE")
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|| "ACTIVE".into()),
+    }))
 }
 
 // Each liability has one assignment. Empty values are unlink tombstones so a
@@ -2366,8 +2619,186 @@ fn get_account_history(
     include_linked: Option<bool>,
 ) -> Result<AccountHistory, String> {
     with_db_ro(&state, |db| {
-        query_account_history(db, &account_id, include_linked.unwrap_or(true))
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        query_account_history(&tx, &account_id, include_linked.unwrap_or(true))
     })
+}
+
+fn query_account_type_breakdown(
+    db: &Connection,
+    account_id: &str,
+) -> Result<Option<Vec<AccountTypeShare>>, rusqlite::Error> {
+    let sign = match account_id {
+        "__assets_total__" => 1.0,
+        "__liabilities_total__" => -1.0,
+        _ => return Ok(None),
+    };
+    let mut stmt = db.prepare(
+        "SELECT a.type, v.balance
+         FROM accounts a
+         JOIN account_values v ON v.id = (
+             SELECT id FROM account_values
+             WHERE account_id = a.id
+             ORDER BY recorded_date DESC, id DESC LIMIT 1
+         )
+         WHERE a.is_ignored = 0
+           AND a.id NOT IN ('__total__', '__assets_total__', '__liabilities_total__')
+           AND v.balance * ?1 > 0
+         ORDER BY a.id",
+    )?;
+    // Use each underlying account's own type, including linked and retired accounts.
+    let mut amounts = std::collections::BTreeMap::<String, f64>::new();
+    for row in stmt.query_map([sign], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+    })? {
+        let (account_type, balance) = row?;
+        *amounts
+            .entry(account_type.trim().to_lowercase())
+            .or_default() += balance.abs();
+    }
+    let total: f64 = amounts.values().sum();
+    let mut breakdown: Vec<_> = amounts
+        .into_iter()
+        .map(|(account_type, amount)| AccountTypeShare {
+            account_type,
+            amount,
+            share: amount / total,
+        })
+        .collect();
+    breakdown.sort_by(|a, b| b.amount.total_cmp(&a.amount));
+    Ok(Some(breakdown))
+}
+
+// Reconstruct only the display breakdown, never stored historical totals. Current
+// inclusion settings are all we have; expose the difference from each saved total.
+fn query_account_composition(
+    db: &Connection,
+    account_id: &str,
+    totals: &[AccountValue],
+) -> Result<Option<AccountComposition>, String> {
+    if !matches!(
+        account_id,
+        "__total__" | "__assets_total__" | "__liabilities_total__"
+    ) {
+        return Ok(None);
+    }
+    let mut stmt = db
+        .prepare(
+            "SELECT id, name FROM accounts WHERE is_ignored = 0
+         AND id NOT IN ('__total__', '__assets_total__', '__liabilities_total__')
+         ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let candidates = stmt
+        .query_map([], |row| {
+            Ok(CompositionAccount {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                colour_index: 0,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let links = asset_parent_links(db)?;
+    let included: std::collections::HashMap<_, _> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, account)| (account.id.clone(), (index, account.clone())))
+        .collect();
+    let mut groups = std::collections::BTreeMap::<String, Vec<Vec<AccountValue>>>::new();
+    for account in &candidates {
+        // Only group into an included primary. Ignored members stay excluded;
+        // an included child of an ignored primary still contributes on its own.
+        let primary = links
+            .get(&account.id)
+            .filter(|id| included.contains_key(*id))
+            .unwrap_or(&account.id);
+        groups
+            .entry(primary.clone())
+            .or_default()
+            .push(query_account_values(db, &account.id, false)?);
+    }
+    let mut accounts = Vec::new();
+    let mut histories = Vec::new();
+    for (primary, members) in groups {
+        let relevant = members.iter().any(|history| {
+            history.is_empty()
+                || history.iter().any(|value| match account_id {
+                    "__assets_total__" => value.balance > 0.0,
+                    "__liabilities_total__" => value.balance < 0.0,
+                    _ => true,
+                })
+        });
+        if relevant {
+            let (colour_index, mut account) = included[&primary].clone();
+            account.colour_index = colour_index;
+            accounts.push(account);
+            histories.push(members);
+        }
+    }
+    let mut cursors: Vec<Vec<usize>> = histories
+        .iter()
+        .map(|members| vec![0; members.len()])
+        .collect();
+    let mut points = Vec::with_capacity(totals.len());
+    for total in totals {
+        let mut balances = Vec::with_capacity(accounts.len());
+        let mut source_dates = Vec::with_capacity(accounts.len());
+        let mut positive_total = 0.0;
+        let mut negative_total = 0.0;
+        for (index, members) in histories.iter().enumerate() {
+            let mut source_date: Option<String> = None;
+            let mut sum = 0.0;
+            for (member_index, history) in members.iter().enumerate() {
+                let cursor = &mut cursors[index][member_index];
+                while *cursor < history.len()
+                    && history[*cursor].recorded_date <= total.recorded_date
+                {
+                    *cursor += 1;
+                }
+                if let Some(source) = cursor.checked_sub(1).map(|i| &history[i]) {
+                    // Classify each underlying balance before grouping so a
+                    // historical overdraft cannot cancel an asset subtotal.
+                    sum += match account_id {
+                        "__assets_total__" => source.balance.max(0.0),
+                        "__liabilities_total__" => source.balance.min(0.0),
+                        _ => source.balance,
+                    };
+                    if source_date
+                        .as_ref()
+                        .is_none_or(|date| date < &source.recorded_date)
+                    {
+                        source_date = Some(source.recorded_date.clone());
+                    }
+                }
+            }
+            // Match linked-history semantics: a member with no history at all
+            // makes the group unknown; before a member's first observation,
+            // use the other observed members, retaining explicit closing zeros.
+            let balance = if members.iter().any(|history| history.is_empty()) {
+                source_date = None;
+                None
+            } else {
+                source_date.as_ref().map(|_| sum)
+            };
+            if let Some(value) = balance {
+                positive_total += value.max(0.0);
+                negative_total += value.min(0.0);
+            }
+            balances.push(balance);
+            source_dates.push(source_date);
+        }
+        points.push(CompositionPoint {
+            recorded_date: total.recorded_date.clone(),
+            balances,
+            source_dates,
+            positive_total,
+            negative_total,
+            difference: total.balance - (positive_total + negative_total),
+        });
+    }
+    Ok(Some(AccountComposition { accounts, points }))
 }
 
 fn query_account_history(
@@ -2380,8 +2811,9 @@ fn query_account_history(
         .query_row(
             "SELECT id, name, type, institution, currency, is_manual, is_ignored,
                         interest_rate, repayment_amount, repayment_frequency,
-                        repayment_frequency_unit, rate_expiry, initial_next_repayment_date
-                 FROM accounts WHERE id = ?1",
+                        repayment_frequency_unit, rate_expiry, initial_next_repayment_date,
+                        EXISTS(SELECT 1 FROM settings WHERE key = 'floating_rate:' || a.id AND value = 'true')
+                 FROM accounts a WHERE id = ?1",
             rusqlite::params![account_id],
             |row| {
                 Ok(Account {
@@ -2396,6 +2828,7 @@ fn query_account_history(
                     repayment_amount: row.get(8)?,
                     repayment_frequency: row.get(9)?,
                     repayment_frequency_unit: row.get(10)?,
+                    is_floating: row.get(13)?,
                     rate_expiry: row.get(11)?,
                     initial_next_repayment_date: row.get(12)?,
                 })
@@ -2458,6 +2891,14 @@ fn query_account_history(
 
     let asset_financing = query_asset_financing(db, &account.id, own_balance)?;
     Ok(AccountHistory {
+        freshness: if include_linked {
+            account_group_freshness(db, &asset_member_ids(db, account_id)?)?
+        } else {
+            account_freshness(db, account_id)?
+        },
+        composition: query_account_composition(db, account_id, &values)?,
+        account_type_breakdown: query_account_type_breakdown(db, account_id)
+            .map_err(|e| e.to_string())?,
         combined_financing: if include_linked {
             query_combined_financing(db, account_id, current_balance)?
         } else {
@@ -2495,8 +2936,9 @@ fn get_all_accounts_config(state: State<'_, AppState>) -> Result<Vec<Account>, S
             .prepare(
                 "SELECT id, name, type, institution, currency, is_manual, is_ignored,
                         interest_rate, repayment_amount, repayment_frequency,
-                        repayment_frequency_unit, rate_expiry, initial_next_repayment_date
-                 FROM accounts
+                        repayment_frequency_unit, rate_expiry, initial_next_repayment_date,
+                        EXISTS(SELECT 1 FROM settings WHERE key = 'floating_rate:' || a.id AND value = 'true')
+                 FROM accounts a
                  WHERE id NOT IN ('__total__', '__assets_total__', '__liabilities_total__')
                  ORDER BY is_manual, institution, name",
             )
@@ -2516,6 +2958,7 @@ fn get_all_accounts_config(state: State<'_, AppState>) -> Result<Vec<Account>, S
                     repayment_amount: row.get(8)?,
                     repayment_frequency: row.get(9)?,
                     repayment_frequency_unit: row.get(10)?,
+                    is_floating: row.get(13)?,
                     rate_expiry: row.get(11)?,
                     initial_next_repayment_date: row.get(12)?,
                 })
@@ -2602,6 +3045,7 @@ fn add_manual_account(
             repayment_amount: None,
             repayment_frequency: None,
             repayment_frequency_unit: None,
+            is_floating: false,
             rate_expiry: None,
             initial_next_repayment_date: None,
         })
@@ -2614,6 +3058,13 @@ fn add_manual_account(
 fn update_liability_repayment(
     state: State<'_, AppState>,
     request: UpdateLiabilityRepaymentRequest,
+) -> Result<(), String> {
+    with_db_rw(&state, |db| save_liability_repayment(db, request))
+}
+
+fn save_liability_repayment(
+    db: &Connection,
+    mut request: UpdateLiabilityRepaymentRequest,
 ) -> Result<(), String> {
     if request.account_id.starts_with("__") {
         return Err("Repayment details cannot be set on a total account".to_string());
@@ -2639,6 +3090,9 @@ fn update_liability_repayment(
         (Some(_), _) => return Err("Choose days, weeks or months for the frequency".to_string()),
         (None, Some(_)) => return Err("Enter a repayment frequency".to_string()),
     }
+    if request.is_floating {
+        request.rate_expiry = None;
+    }
     for (label, value) in [
         ("Rate expiry", request.rate_expiry.as_deref()),
         (
@@ -2655,45 +3109,52 @@ fn update_liability_repayment(
         }
     }
 
-    with_db_rw(&state, |db| {
-        let current_balance: Option<f64> = db
-            .query_row(
-                "SELECT (
-                    SELECT balance FROM account_values
-                    WHERE account_id = a.id
-                    ORDER BY recorded_date DESC, id DESC LIMIT 1
-                 )
-                 FROM accounts a WHERE a.id = ?1",
-                rusqlite::params![request.account_id],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("Account not found: {}", e))?;
-        if !matches!(current_balance, Some(balance) if balance < 0.0) {
-            return Err("Repayment details can only be set for a liability account".to_string());
-        }
-
-        db.execute(
-            "UPDATE accounts SET
-                interest_rate = ?2,
-                repayment_amount = ?3,
-                repayment_frequency = ?4,
-                repayment_frequency_unit = ?5,
-                rate_expiry = ?6,
-                initial_next_repayment_date = ?7
-             WHERE id = ?1",
-            rusqlite::params![
-                request.account_id,
-                request.interest_rate,
-                request.repayment_amount,
-                request.repayment_frequency,
-                request.repayment_frequency_unit,
-                request.rate_expiry,
-                request.initial_next_repayment_date,
-            ],
+    let current_balance: Option<f64> = db
+        .query_row(
+            "SELECT (
+                SELECT balance FROM account_values
+                WHERE account_id = a.id
+                ORDER BY recorded_date DESC, id DESC LIMIT 1
+             )
+             FROM accounts a WHERE a.id = ?1",
+            rusqlite::params![request.account_id],
+            |row| row.get(0),
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })
+        .map_err(|e| format!("Account not found: {}", e))?;
+    if !matches!(current_balance, Some(balance) if balance < 0.0) {
+        return Err("Repayment details can only be set for a liability account".to_string());
+    }
+
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE accounts SET
+            interest_rate = ?2,
+            repayment_amount = ?3,
+            repayment_frequency = ?4,
+            repayment_frequency_unit = ?5,
+            rate_expiry = ?6,
+            initial_next_repayment_date = ?7
+         WHERE id = ?1",
+        rusqlite::params![
+            request.account_id,
+            request.interest_rate,
+            request.repayment_amount,
+            request.repayment_frequency,
+            request.repayment_frequency_unit,
+            request.rate_expiry,
+            request.initial_next_repayment_date,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+        rusqlite::params![
+            format!("floating_rate:{}", request.account_id),
+            request.is_floating.to_string(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2703,34 +3164,56 @@ fn add_manual_account_value(
 ) -> Result<(), String> {
     let today = Local::now().format("%Y-%m-%d").to_string();
     with_db_rw(&state, |db| {
-        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
-        // Verify it's a manual account
-        let is_manual: bool = tx
+        save_manual_balance(db, &request.account_id, request.balance, &today)
+    })
+}
+
+fn save_manual_balance(
+    db: &Connection,
+    account_id: &str,
+    balance: f64,
+    today: &str,
+) -> Result<(), String> {
+    if account_id.starts_with("__") {
+        return Err("Cannot add a balance to a virtual account".into());
+    }
+    if !balance.is_finite() {
+        return Err("Enter a valid balance".into());
+    }
+
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let is_manual: bool = tx
+        .query_row(
+            "SELECT is_manual != 0 FROM accounts WHERE id = ?1",
+            [account_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Account not found: {e}"))?;
+
+    if !is_manual {
+        let previous_balance: Option<f64> = tx
             .query_row(
-                "SELECT is_manual != 0 FROM accounts WHERE id = ?1",
-                rusqlite::params![request.account_id],
+                "SELECT balance FROM account_values WHERE account_id = ?1
+                 ORDER BY recorded_date DESC, id DESC LIMIT 1",
+                [account_id],
                 |row| row.get(0),
             )
-            .map_err(|e| format!("Account not found: {}", e))?;
-
-        if !is_manual {
-            return Err("Can only add values to manual accounts".to_string());
-        }
-
-        // A manual account follows the same one-value-per-account-per-day rule
-        // as fetched and virtual accounts. A second save today replaces the
-        // earlier value instead of creating a duplicate chart point.
-        upsert_daily_account_value(&tx, &request.account_id, request.balance, &today)
+            .optional()
             .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE settings.value = ''",
+            rusqlite::params![
+                format!("akahu_manual_balance:{account_id}"),
+                serde_json::to_string(&previous_balance).map_err(|e| e.to_string())?
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
-        // Recalculate the virtual total
-        recompute_total(&tx, &today).map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-
-        Ok(())
-    })?;
-
-    Ok(())
+    upsert_daily_account_value(&tx, account_id, balance, today).map_err(|e| e.to_string())?;
+    recompute_total(&tx, today).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Delete the most-recently-added value row for a manual account (the row with
@@ -3575,6 +4058,407 @@ fn seed_total_if_missing(conn: &Connection) {
 mod tests {
     use super::*;
 
+    async fn akahu_test_server(
+        replies: Vec<(&'static str, u16, String, std::time::Duration)>,
+        saved: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (AkahuClient, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = AkahuClient::new("test-app".into(), "test-token".into()).unwrap();
+        client.base_url = format!("http://{}", listener.local_addr().unwrap());
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let server = tokio::spawn(async move {
+            for (expected, status, body, delay) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut bytes = [0; 1024];
+                    let count = socket.read(&mut bytes).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&bytes[..count]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                assert!(String::from_utf8_lossy(&request).starts_with(expected));
+                if expected.starts_with("POST") {
+                    assert!(
+                        saved.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                        "cached balances must be saved before requesting provider updates"
+                    );
+                }
+                // Send headers first so the timeout test also covers a stalled body.
+                socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                tokio::time::sleep(delay).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        (client, server)
+    }
+
+    fn akahu_response(bank_value: f64, bank_time: &str, sharesies_time: &str) -> String {
+        serde_json::json!({"success":true,"items":[
+            {"_id":"bank","name":"Bank","status":"ACTIVE","balance":{"current":bank_value,"currency":"NZD"},"refreshed":{"balance":bank_time}},
+            {"_id":"sharesies","name":"Sharesies","status":"ACTIVE","balance":{"current":100,"currency":"NZD"},"refreshed":{"balance":sharesies_time}}
+        ]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn akahu_pipeline_saves_cache_before_refresh_and_partial_updates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let saved = Arc::new(AtomicUsize::new(0));
+        let old = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let recent = Utc::now().to_rfc3339();
+        let no_delay = std::time::Duration::ZERO;
+        let (client, server) = akahu_test_server(
+            vec![
+                (
+                    "GET /accounts ",
+                    200,
+                    akahu_response(100.0, &old, &old),
+                    no_delay,
+                ),
+                (
+                    "POST /refresh ",
+                    200,
+                    r#"{"success":true}"#.into(),
+                    no_delay,
+                ),
+                (
+                    "GET /accounts ",
+                    200,
+                    akahu_response(200.0, &recent, &old),
+                    no_delay,
+                ),
+                (
+                    "GET /accounts ",
+                    200,
+                    akahu_response(200.0, &recent, &recent),
+                    no_delay,
+                ),
+            ],
+            saved.clone(),
+        )
+        .await;
+        let db = test_db();
+        let mut observed = Vec::new();
+        let (phase, _) = run_akahu_refresh(
+            &client,
+            AkahuRefreshPolicy {
+                poll_for: std::time::Duration::from_secs(2),
+                poll_interval: std::time::Duration::from_millis(1),
+            },
+            |accounts| {
+                persist_akahu_accounts(&db, accounts, Utc::now())?;
+                observed.push((
+                    accounts[0].balance.as_ref().unwrap().current,
+                    balance_freshness_issues(accounts, Utc::now(), Duration::minutes(65)).len(),
+                ));
+                saved.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(phase, AkahuRefreshPhase::Complete);
+        assert_eq!(
+            observed,
+            vec![(Some(100.0), 2), (Some(200.0), 1), (Some(200.0), 0)]
+        );
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM account_values WHERE account_id = 'bank'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn akahu_pipeline_surfaces_api_error_after_saving_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let saved = Arc::new(AtomicUsize::new(0));
+        let old = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let (client, server) = akahu_test_server(
+            vec![
+                (
+                    "GET /accounts ",
+                    200,
+                    akahu_response(100.0, &old, &old),
+                    std::time::Duration::ZERO,
+                ),
+                (
+                    "POST /refresh ",
+                    403,
+                    r#"{"success":false}"#.into(),
+                    std::time::Duration::ZERO,
+                ),
+            ],
+            saved.clone(),
+        )
+        .await;
+        let error = run_akahu_refresh(
+            &client,
+            AkahuRefreshPolicy::default(),
+            |_| {
+                saved.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(true),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(saved.load(Ordering::SeqCst), 1);
+        assert!(error.contains("Available balances were saved") && error.contains("HTTP 403"));
+    }
+
+    #[tokio::test]
+    async fn akahu_http_timeout_bounds_a_stalled_response_body() {
+        let (client, server) = akahu_test_server(
+            vec![(
+                "GET /accounts ",
+                200,
+                r#"{"success":true,"items":[]}"#.into(),
+                std::time::Duration::from_secs(1),
+            )],
+            Arc::default(),
+        )
+        .await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), client.accounts())
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err(), "Akahu request timed out");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn akahu_background_deadline_reports_older_balances_without_a_timeout_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let saved = Arc::new(AtomicUsize::new(0));
+        let old = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let (client, server) = akahu_test_server(
+            vec![
+                (
+                    "GET /accounts ",
+                    200,
+                    akahu_response(100.0, &old, &old),
+                    std::time::Duration::ZERO,
+                ),
+                (
+                    "POST /refresh ",
+                    200,
+                    r#"{"success":true}"#.into(),
+                    std::time::Duration::ZERO,
+                ),
+            ],
+            saved.clone(),
+        )
+        .await;
+        let (phase, message) = run_akahu_refresh(
+            &client,
+            AkahuRefreshPolicy {
+                poll_for: std::time::Duration::ZERO,
+                poll_interval: std::time::Duration::from_secs(10),
+            },
+            |_| {
+                saved.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || Ok(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(phase, AkahuRefreshPhase::Warning);
+        assert!(message.contains("older or unknown source times"));
+        assert!(!message.contains("timed out"));
+    }
+
+    #[test]
+    fn akahu_cached_balances_save_independently_with_source_times() {
+        let db = test_db();
+        let now = DateTime::parse_from_rfc3339("2026-11-12T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut accounts = vec![
+            akahu_account(
+                "Sharesies",
+                Some("ACTIVE"),
+                Some("NZD"),
+                Some("2026-11-11T04:00:00Z"),
+            ),
+            akahu_account(
+                "Bank",
+                Some("ACTIVE"),
+                Some("NZD"),
+                Some("2026-11-12T03:50:00Z"),
+            ),
+        ];
+        assert_eq!(persist_akahu_accounts(&db, &accounts, now).unwrap(), 2);
+        let source = account_freshness(&db, "account-sharesies")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            source.source_updated_at.as_deref(),
+            Some("2026-11-11T04:00:00+00:00")
+        );
+        assert_eq!(
+            source.downloaded_at.as_deref(),
+            Some("2026-11-12T04:00:00+00:00")
+        );
+        accounts[1].balance.as_mut().unwrap().current = Some(200.0);
+        accounts[1].refreshed.as_mut().unwrap().balance = Some("2026-11-12T04:01:00Z".into());
+        persist_akahu_accounts(&db, &accounts, now + Duration::minutes(2)).unwrap();
+        let (count, balance): (i64, f64) = db.query_row("SELECT COUNT(*), MAX(balance) FROM account_values WHERE account_id = 'account-bank'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((count, balance), (1, 200.0));
+        assert_eq!(
+            balance_freshness_issues(&accounts, now, Duration::minutes(65)).len(),
+            1
+        );
+        // A late cached response must not roll a newly downloaded balance back.
+        accounts[1].balance.as_mut().unwrap().current = Some(50.0);
+        accounts[1].refreshed.as_mut().unwrap().balance = Some("2026-11-12T03:50:00Z".into());
+        persist_akahu_accounts(&db, &accounts, now + Duration::minutes(3)).unwrap();
+        assert_eq!(
+            query_accounts_summary(&db, false)
+                .unwrap()
+                .iter()
+                .find(|a| a.account.id == "account-bank")
+                .unwrap()
+                .latest_balance,
+            Some(200.0)
+        );
+    }
+
+    #[test]
+    fn akahu_missing_and_inactive_balances_preserve_history() {
+        let db = test_db();
+        let now = Utc::now();
+        let mut accounts = vec![akahu_account(
+            "Bank",
+            Some("ACTIVE"),
+            Some("NZD"),
+            Some(&now.to_rfc3339()),
+        )];
+        persist_akahu_accounts(&db, &accounts, now).unwrap();
+        accounts[0].balance.as_mut().unwrap().current = None;
+        persist_akahu_accounts(&db, &accounts, now + Duration::days(1)).unwrap();
+        accounts[0].balance.as_mut().unwrap().current = Some(0.0);
+        accounts[0].status = Some("INACTIVE".into());
+        persist_akahu_accounts(&db, &accounts, now + Duration::days(1)).unwrap();
+        let (count, balance): (i64, f64) = db.query_row("SELECT COUNT(*), MAX(balance) FROM account_values WHERE account_id = 'account-bank'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((count, balance), (1, 100.0));
+        assert_eq!(
+            account_freshness(&db, "account-bank")
+                .unwrap()
+                .unwrap()
+                .status,
+            "INACTIVE"
+        );
+    }
+
+    #[test]
+    fn manual_akahu_balance_holds_until_a_new_source_update() {
+        let db = test_db();
+        // Use local noon to make the same-day assertions timezone independent.
+        let today = Local::now().date_naive();
+        let now = today
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let source = now - Duration::days(1);
+        let mut account = akahu_account(
+            "Bank",
+            Some("ACTIVE"),
+            Some("NZD"),
+            Some(&source.to_rfc3339()),
+        );
+        persist_akahu_accounts(&db, std::slice::from_ref(&account), now).unwrap();
+        save_manual_balance(&db, &account.id, 175.0, &today.to_string()).unwrap();
+        save_manual_balance(&db, &account.id, 180.0, &today.to_string()).unwrap();
+
+        assert_eq!(
+            persist_akahu_accounts(&db, std::slice::from_ref(&account), now + Duration::days(1))
+                .unwrap(),
+            0
+        );
+        let summaries = query_accounts_summary(&db, false).unwrap();
+        let bank = summaries
+            .iter()
+            .find(|a| a.account.id == account.id)
+            .unwrap();
+        assert!(!bank.account.is_manual);
+        assert_eq!(bank.latest_balance, Some(180.0));
+        let total = summaries
+            .iter()
+            .find(|a| a.account.id == "__total__")
+            .unwrap();
+        assert_eq!(total.latest_balance, Some(180.0));
+
+        account.balance.as_mut().unwrap().current = Some(205.0);
+        account.refreshed.as_mut().unwrap().balance = Some(now.to_rfc3339());
+        persist_akahu_accounts(&db, std::slice::from_ref(&account), now + Duration::days(1))
+            .unwrap();
+        let values = query_account_values(&db, &account.id, false).unwrap();
+        assert_eq!(
+            values.iter().map(|v| v.balance).collect::<Vec<_>>(),
+            [180.0, 205.0]
+        );
+        let summaries = query_accounts_summary(&db, false).unwrap();
+        let total = summaries
+            .iter()
+            .find(|a| a.account.id == "__total__")
+            .unwrap();
+        assert_eq!(total.latest_balance, Some(205.0));
+    }
+
+    #[test]
+    fn undated_akahu_balance_is_compared_with_the_pre_manual_value() {
+        let db = test_db();
+        let now = Utc::now();
+        let today = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        let mut account = akahu_account("Bank", Some("ACTIVE"), Some("NZD"), None);
+        persist_akahu_accounts(&db, std::slice::from_ref(&account), now).unwrap();
+        save_manual_balance(&db, &account.id, 175.0, &today).unwrap();
+        save_manual_balance(&db, &account.id, 180.0, &today).unwrap();
+        assert_eq!(
+            persist_akahu_accounts(&db, std::slice::from_ref(&account), now).unwrap(),
+            0
+        );
+
+        account.balance.as_mut().unwrap().current = Some(210.0);
+        assert_eq!(
+            persist_akahu_accounts(&db, std::slice::from_ref(&account), now).unwrap(),
+            1
+        );
+        let values = query_account_values(&db, &account.id, false).unwrap();
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].balance, 210.0);
+    }
+
+    #[test]
+    fn akahu_refresh_rest_period_does_not_block_cached_downloads() {
+        let db = test_db();
+        let now = Utc::now();
+        assert!(reserve_akahu_refresh(&db, now).unwrap());
+        assert!(!reserve_akahu_refresh(&db, now + Duration::minutes(59)).unwrap());
+        assert!(reserve_akahu_refresh(&db, now + Duration::hours(1)).unwrap());
+    }
+
     fn akahu_account(
         name: &str,
         status: Option<&str>,
@@ -3628,6 +4512,7 @@ mod tests {
             repayment_amount,
             repayment_frequency: frequency,
             repayment_frequency_unit: unit.map(str::to_string),
+            is_floating: false,
             rate_expiry: Some("2026-12-31".into()),
             initial_next_repayment_date: next_date.map(str::to_string),
         }
@@ -4429,16 +5314,6 @@ mod tests {
         assert!(balance_freshness_issues(&accounts, now, Duration::minutes(65)).is_empty());
     }
 
-    #[tokio::test]
-    async fn refresh_wait_timeout_is_a_non_fatal_incomplete_result() {
-        let completed =
-            wait_for_refresh_with_timeout(std::future::pending::<Result<bool, String>>(), 0)
-                .await
-                .unwrap();
-
-        assert!(!completed);
-    }
-
     #[test]
     fn totals_use_latest_date_not_highest_insert_id() {
         let conn = test_db();
@@ -4648,7 +5523,7 @@ fn create_mobile_snapshot(
             INSERT INTO main.account_values SELECT id,account_id,balance,recorded_date FROM origin.account_values;
             INSERT INTO main.fetch_log SELECT id,fetched_at FROM origin.fetch_log;
             INSERT INTO main.settings SELECT key,value FROM origin.settings
-                WHERE key = 'last_fetch_at' OR key GLOB 'retired_account:*' OR key GLOB 'liability_asset:*' OR key GLOB 'asset_parent:*';")
+                WHERE key = 'last_fetch_at' OR key GLOB 'retired_account:*' OR key GLOB 'liability_asset:*' OR key GLOB 'asset_parent:*' OR key GLOB 'akahu_freshness:*' OR key GLOB 'floating_rate:*';")
             .map_err(|e| e.to_string())?;
         source_db
             .execute(
@@ -4949,6 +5824,7 @@ pub fn run() {
             }
         })
         .manage(SyncState::default())
+        .manage(AkahuRefreshState::default())
         .manage(AppState {
             db_path,
             local_lock: Mutex::new(()),
@@ -4957,6 +5833,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_sync_status,
             fetch_akahu_balances,
+            get_akahu_refresh_status,
             print_financial_report,
             get_accounts_summary,
             set_account_retired,
@@ -5108,6 +5985,40 @@ mod mobile_sync_tests {
     }
 
     #[test]
+    fn mobile_snapshot_exports_source_freshness_but_not_refresh_control() {
+        let dir = TestDirectory::new();
+        let src = dir.path("source.db");
+        let snapshot = dir.path("snapshot.db");
+        source(&src);
+        let db = Connection::open(&src).unwrap();
+        save_account_freshness(
+            &db,
+            "savings",
+            &AccountFreshness {
+                source_updated_at: Some("2026-11-11T04:00:00+00:00".into()),
+                downloaded_at: Some("2026-11-12T04:00:00+00:00".into()),
+                status: "ACTIVE".into(),
+            },
+        )
+        .unwrap();
+        reserve_akahu_refresh(&db, Utc::now()).unwrap();
+        drop(db);
+        create_mobile_snapshot(&src, &snapshot).unwrap();
+        let db = open_db_ro(&snapshot).unwrap();
+        let history = query_account_history(&db, "savings", false).unwrap();
+        let freshness = history.freshness.unwrap();
+        assert_eq!(
+            freshness.source_updated_at.as_deref(),
+            Some("2026-11-11T04:00:00+00:00")
+        );
+        assert_eq!(
+            freshness.downloaded_at.as_deref(),
+            Some("2026-11-12T04:00:00+00:00")
+        );
+        assert!(snapshot_setting(&db, "akahu_last_refresh_attempt").is_none());
+    }
+
+    #[test]
     fn invalid_downloads_preserve_cache_and_valid_updates_replace_it() {
         let dir = TestDirectory::new();
         let src = dir.path("source.db");
@@ -5198,6 +6109,25 @@ mod report_tests {
           ('__liabilities_total__',-400,'2026-09-30'),('__liabilities_total__',-350,'2026-10-15');").unwrap();
         db
     }
+    #[test]
+    fn floating_repayment_clears_expiry_and_can_be_switched_back() {
+        let db = report_db();
+        let read = || query_account_history(&db, "loan", false).unwrap().account;
+        assert!(!read().is_floating);
+        let expiry = "2027-06-30";
+        for floating in [false, true, false] {
+            let request = serde_json::from_value(serde_json::json!({
+                "account_id": "loan", "is_floating": floating,
+                "rate_expiry": expiry, "interest_rate": 5.25
+            })).unwrap();
+            save_liability_repayment(&db, request).unwrap();
+            let account = read();
+            assert_eq!(account.is_floating, floating);
+            assert_eq!(account.rate_expiry.as_deref(), (!floating).then_some(expiry));
+            assert_eq!(account.interest_rate, Some(5.25));
+        }
+    }
+
     fn today() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 10, 17).unwrap()
     }
@@ -5351,6 +6281,284 @@ mod report_tests {
         // Optional local browser-test fixture containing only synthetic data.
         if let Ok(path) = std::env::var("REPORT_FIXTURE_PATH") {
             fs::write(path, json).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod composition_tests {
+    use super::*;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        init_db(&db);
+        db.execute_batch("INSERT INTO accounts(id,name,currency,is_ignored) VALUES
+            ('cash','Savings','NZD',0), ('loan','Mortgage','NZD',0),
+            ('old','Retired provider','NZD',0), ('new','New provider','NZD',0),
+            ('ignored','Ignored account','NZD',1), ('unknown','No history','NZD',0),
+            ('__total__','Total','NZD',0), ('__assets_total__','Assets Total','NZD',0),
+            ('__liabilities_total__','Liabilities Total','NZD',0);
+            UPDATE accounts SET type = 'Savings' WHERE id = 'cash';
+            UPDATE accounts SET type = 'Investment' WHERE id IN ('new', 'old');
+            UPDATE accounts SET type = 'Mortgage' WHERE id = 'loan';
+            INSERT INTO settings(key,value) VALUES ('retired_account:old','true'), ('asset_parent:old','new');
+            INSERT INTO account_values(account_id,balance,recorded_date) VALUES
+            ('cash',100,'2025-01-01'), ('loan',-40,'2025-01-01'), ('old',50,'2025-01-01'),
+            ('cash',110,'2026-01-01'), ('cash',120,'2026-01-01'),
+            ('new',70,'2026-10-01'), ('old',0,'2026-10-01'), ('loan',20,'2026-10-19'),
+            ('ignored',9999,'2025-01-01'),
+            ('__total__',110,'2025-01-01'), ('__total__',130,'2026-01-01'),
+            ('__total__',150,'2026-10-01'), ('__total__',215,'2026-10-19'),
+            ('__assets_total__',150,'2025-01-01'), ('__assets_total__',170,'2026-01-01'),
+            ('__assets_total__',190,'2026-10-01'), ('__assets_total__',210,'2026-10-19'),
+            ('__liabilities_total__',-40,'2025-01-01'), ('__liabilities_total__',-40,'2026-01-01'),
+            ('__liabilities_total__',-40,'2026-10-01'), ('__liabilities_total__',0,'2026-10-19');").unwrap();
+        db
+    }
+
+    #[test]
+    fn composition_groups_linked_history_without_double_counting_or_writes() {
+        let db = fixture();
+        let before: i64 = db
+            .query_row("SELECT total_changes()", [], |r| r.get(0))
+            .unwrap();
+        let history = query_account_history(&db, "__total__", true).unwrap();
+        let composition = history.composition.as_ref().unwrap();
+        let index = |id: &str| {
+            composition
+                .accounts
+                .iter()
+                .position(|a| a.id == id)
+                .unwrap()
+        };
+        assert!(!composition
+            .accounts
+            .iter()
+            .any(|a| a.id == "ignored" || a.id.starts_with("__")));
+        assert!(!composition.accounts.iter().any(|a| a.id == "old"));
+        assert_eq!(composition.points[0].balances[index("new")], Some(50.0));
+        assert_eq!(composition.points[1].balances[index("cash")], Some(120.0));
+        assert_eq!(composition.points[2].balances[index("new")], Some(70.0));
+        assert_eq!(
+            composition.points[2].source_dates[index("cash")].as_deref(),
+            Some("2026-01-01")
+        );
+        assert!(composition
+            .points
+            .iter()
+            .all(|p| p.balances[index("unknown")].is_none()));
+        assert_eq!(composition.points[3].positive_total, 210.0);
+        assert_eq!(composition.points[3].negative_total, 0.0);
+        assert_eq!(composition.points[3].difference, 5.0);
+        assert_eq!(history.current_balance, Some(215.0));
+        assert_eq!(history.values[0].balance, 110.0);
+        let after: i64 = db
+            .query_row("SELECT total_changes()", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            before, after,
+            "Composition must never write to the database"
+        );
+    }
+
+    #[test]
+    fn composition_classifies_sign_at_each_date_and_keeps_retired_accounts() {
+        let db = fixture();
+        for (id, first, last) in [
+            ("__assets_total__", 0.0, 20.0),
+            ("__liabilities_total__", -40.0, 0.0),
+        ] {
+            let history = query_account_history(&db, id, true).unwrap();
+            let composition = history.composition.unwrap();
+            let loan = composition
+                .accounts
+                .iter()
+                .position(|a| a.id == "loan")
+                .unwrap();
+            assert_eq!(composition.points[0].balances[loan], Some(first));
+            assert_eq!(composition.points[3].balances[loan], Some(last));
+            assert!(composition.points.iter().all(|p| p.difference == 0.0));
+            if id == "__assets_total__" {
+                assert!(composition.accounts.iter().any(|a| a.id == "new"));
+                assert!(!composition.accounts.iter().any(|a| a.id == "old"));
+                assert!(composition.points.iter().all(|p| p.negative_total == 0.0));
+            } else {
+                assert!(composition.points.iter().all(|p| p.positive_total == 0.0));
+            }
+        }
+        assert!(query_account_history(&db, "cash", true)
+            .unwrap()
+            .composition
+            .is_none());
+    }
+
+    #[test]
+    fn composition_handles_empty_histories_and_no_contributors() {
+        let db = fixture();
+        db.execute(
+            "DELETE FROM account_values WHERE account_id = '__total__'",
+            [],
+        )
+        .unwrap();
+        let history = query_account_history(&db, "__total__", true).unwrap();
+        assert!(history.composition.unwrap().points.is_empty());
+        db.execute("UPDATE accounts SET is_ignored = 1 WHERE id NOT IN ('__total__','__assets_total__','__liabilities_total__')", []).unwrap();
+        let history = query_account_history(&db, "__assets_total__", true).unwrap();
+        let composition = history.composition.unwrap();
+        assert!(composition.accounts.is_empty());
+        assert_eq!(composition.points[0].difference, 150.0);
+    }
+
+    #[test]
+    fn composition_linked_groups_preserve_member_signs_and_ignore_scope() {
+        let db = fixture();
+        db.execute("UPDATE account_values SET balance = -30 WHERE account_id = 'old' AND recorded_date = '2026-10-01'", []).unwrap();
+        for (id, expected) in [
+            ("__total__", 40.0),
+            ("__assets_total__", 70.0),
+            ("__liabilities_total__", -30.0),
+        ] {
+            let composition = query_account_history(&db, id, true)
+                .unwrap()
+                .composition
+                .unwrap();
+            let group = composition
+                .accounts
+                .iter()
+                .position(|a| a.id == "new")
+                .unwrap();
+            assert_eq!(composition.points[2].balances[group], Some(expected));
+            assert!(!composition.accounts.iter().any(|a| a.id == "old"));
+        }
+        db.execute("UPDATE accounts SET is_ignored = 1 WHERE id = 'old'", [])
+            .unwrap();
+        let composition = query_account_history(&db, "__total__", true)
+            .unwrap()
+            .composition
+            .unwrap();
+        let group = composition
+            .accounts
+            .iter()
+            .position(|a| a.id == "new")
+            .unwrap();
+        assert_eq!(composition.points[2].balances[group], Some(70.0));
+        db.execute("UPDATE accounts SET is_ignored = CASE WHEN id = 'new' THEN 1 ELSE 0 END WHERE id IN ('new','old')", []).unwrap();
+        let composition = query_account_history(&db, "__total__", true)
+            .unwrap()
+            .composition
+            .unwrap();
+        assert!(!composition.accounts.iter().any(|a| a.id == "new"));
+        let old = composition
+            .accounts
+            .iter()
+            .position(|a| a.id == "old")
+            .unwrap();
+        assert_eq!(composition.points[2].balances[old], Some(-30.0));
+    }
+
+    #[test]
+    fn composition_linked_missing_history_and_unlinking_remain_honest() {
+        let db = fixture();
+        db.execute("DELETE FROM account_values WHERE account_id = 'new'", [])
+            .unwrap();
+        let composition = query_account_history(&db, "__total__", true)
+            .unwrap()
+            .composition
+            .unwrap();
+        let group = composition
+            .accounts
+            .iter()
+            .position(|a| a.id == "new")
+            .unwrap();
+        assert!(composition
+            .points
+            .iter()
+            .all(|p| p.balances[group].is_none()));
+        db.execute(
+            "UPDATE settings SET value = '' WHERE key = 'asset_parent:old'",
+            [],
+        )
+        .unwrap();
+        let composition = query_account_history(&db, "__total__", true)
+            .unwrap()
+            .composition
+            .unwrap();
+        let old = composition
+            .accounts
+            .iter()
+            .position(|a| a.id == "old")
+            .unwrap();
+        assert_eq!(composition.points[0].balances[old], Some(50.0));
+        assert_eq!(composition.points[2].balances[old], Some(0.0));
+        assert!(composition.accounts.iter().any(|a| a.id == "new"));
+    }
+
+    #[test]
+    fn account_type_breakdown_matches_current_subtotals_and_uses_underlying_types() {
+        let db = fixture();
+        db.execute_batch(
+            "INSERT INTO accounts(id,name,type) VALUES
+               ('cash2','Cash reserve',' SAVINGS '), ('card','Credit card','Credit Card'),
+               ('mortgage','Home loan','Mortgage');
+             UPDATE accounts SET type = '' WHERE id = 'old';
+             INSERT INTO account_values(account_id,balance,recorded_date) VALUES
+               ('cash2',30,'2026-10-19'), ('cash2',300,'2025-01-01'),
+               ('old',10,'2026-10-19'), ('card',-50,'2026-10-19'),
+               ('mortgage',-150,'2026-10-19');",
+        )
+        .unwrap();
+        recompute_total(&db, "2026-10-19").unwrap();
+        for (id, expected) in [
+            (
+                "__assets_total__",
+                vec![
+                    ("savings", 150.0),
+                    ("investment", 70.0),
+                    ("mortgage", 20.0),
+                    ("", 10.0),
+                ],
+            ),
+            (
+                "__liabilities_total__",
+                vec![("mortgage", 150.0), ("credit card", 50.0)],
+            ),
+        ] {
+            let history = query_account_history(&db, id, true).unwrap();
+            let total = history.current_balance.unwrap().abs();
+            let breakdown = history.account_type_breakdown.unwrap();
+            assert_eq!(breakdown.len(), expected.len());
+            assert_eq!(breakdown.iter().map(|row| row.amount).sum::<f64>(), total);
+            for (row, (account_type, amount)) in breakdown.iter().zip(expected) {
+                assert_eq!(row.account_type, account_type);
+                assert_eq!(row.amount, amount);
+                assert_eq!(row.share, amount / total);
+            }
+        }
+        for id in ["__total__", "cash"] {
+            assert!(query_account_type_breakdown(&db, id).unwrap().is_none());
+        }
+        assert!(
+            query_account_type_breakdown(&fixture(), "__liabilities_total__")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn composition_serialize_ui_fixture() {
+        let db = fixture();
+        let fixtures: Vec<_> = [
+            "__total__",
+            "__assets_total__",
+            "__liabilities_total__",
+            "cash",
+        ]
+        .iter()
+        .map(|id| query_account_history(&db, id, true).unwrap())
+        .collect();
+        if let Ok(path) = std::env::var("COMPOSITION_FIXTURE_PATH") {
+            std::fs::write(path, serde_json::to_string(&fixtures).unwrap()).unwrap();
         }
     }
 }

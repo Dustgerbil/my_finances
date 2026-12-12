@@ -10,6 +10,7 @@ export interface Account {
   repayment_amount: number | null;
   repayment_frequency: number | null;
   repayment_frequency_unit: "days" | "weeks" | "months" | null;
+  is_floating: boolean;
   rate_expiry: string | null;
   initial_next_repayment_date: string | null;
 }
@@ -28,6 +29,7 @@ export interface DeletedValue {
 }
 
 export interface CombinedAssetSummary {
+  freshness: AccountFreshness | null;
   account_count: number;
   latest_balance: number | null;
   previous_balance: number | null;
@@ -42,6 +44,7 @@ export interface AssetLinks {
 }
 
 export interface AccountSummary {
+  freshness: AccountFreshness | null;
   combined: CombinedAssetSummary | null;
   is_retired: boolean;
   account: Account;
@@ -52,6 +55,9 @@ export interface AccountSummary {
 }
 
 export interface AccountHistory {
+  freshness: AccountFreshness | null;
+  composition: AccountComposition | null;
+  account_type_breakdown: { account_type: string; amount: number; share: number }[] | null;
   combined_financing: AssetFinancing | null;
   asset_links: AssetLinks | null;
   asset_financing: AssetFinancing | null;
@@ -67,6 +73,30 @@ export interface AccountHistory {
   next_repayment_date: string | null;
   estimated_repayment_date: string | null;
   repayment_estimate_status: string | null;
+}
+
+export interface AccountComposition {
+  accounts: { id: string; name: string; colour_index: number }[];
+  points: {
+    recorded_date: string;
+    balances: (number | null)[];
+    source_dates: (string | null)[];
+    positive_total: number;
+    negative_total: number;
+    difference: number;
+  }[];
+}
+
+export interface AccountFreshness {
+  source_updated_at: string | null;
+  downloaded_at: string | null;
+  status: string;
+}
+
+export interface AkahuRefreshStatus {
+  revision: number;
+  phase: "idle" | "downloading" | "refreshing" | "complete" | "warning" | "error";
+  message: string;
 }
 
 export interface FinancingLiability {
@@ -132,7 +162,8 @@ export interface ReportMortgage {
   opening_debt: number | null; closing_debt: number | null; reduction: number | null;
   balance_date: string | null; interest_rate: number | null;
   repayment_amount: number | null; repayment_frequency: number | null;
-  repayment_frequency_unit: string | null; rate_expiry: string | null;
+  repayment_frequency_unit: string | null; is_floating: boolean;
+  rate_expiry: string | null;
   payoff_date: string | null; payoff_status: string | null;
 }
 export interface ReportEquityValue {

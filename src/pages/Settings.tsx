@@ -366,7 +366,7 @@ export default function Settings() {
               <strong>{health.is_icloud ? "iCloud Drive" : "Local only"}</strong>
             </div>
             <div className="health-item">
-              <span>Last successful fetch</span>
+              <span>Last Akahu download</span>
               <strong>{formatHealthDate(health.last_fetch_at)}</strong>
             </div>
             <div className="health-item">
