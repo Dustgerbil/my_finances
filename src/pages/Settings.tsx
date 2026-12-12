@@ -1,11 +1,19 @@
+import WealthComparisonSettings from '../components/WealthComparisonSettings';
 import { useState, useEffect, useCallback } from "react";
-import { useNavigate } from "react-router";
+import { useLocation, useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
+import { IPhoneSyncSettings } from "../sync";
 import type { BackupSettings, DataHealth } from "../types";
 
 export default function Settings() {
   const navigate = useNavigate();
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (hash === '#wealth-comparison') {
+      document.getElementById('wealth-comparison')?.scrollIntoView({ block: 'start' });
+    }
+  }, [hash]);
   const [appId, setAppId] = useState("");
   const [userToken, setUserToken] = useState("");
   const [saving, setSaving] = useState(false);
@@ -210,6 +218,8 @@ export default function Settings() {
         </button>
       </div>
 
+      <WealthComparisonSettings />
+
       <div className="card add-manual-form">
         <h3>Akahu Credentials</h3>
         <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", marginBottom: "8px" }}>
@@ -328,6 +338,8 @@ export default function Settings() {
         </div>
       </div>
 
+      <IPhoneSyncSettings />
+
       <section className="card data-health" aria-labelledby="data-health-title">
         <div className="data-health-header">
           <div>
@@ -354,7 +366,7 @@ export default function Settings() {
               <strong>{health.is_icloud ? "iCloud Drive" : "Local only"}</strong>
             </div>
             <div className="health-item">
-              <span>Last successful fetch</span>
+              <span>Last Akahu download</span>
               <strong>{formatHealthDate(health.last_fetch_at)}</strong>
             </div>
             <div className="health-item">

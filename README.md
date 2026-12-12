@@ -26,11 +26,20 @@ and never touches a third-party server.
 
 ## Features
 
-- **One-click balance refresh** — fetches live balances from all your Akahu
-  accounts and stores them once per day.
-- **Dashboard** — a card per account showing current balance and 30/180/360-day
-  change chips, plus virtual "Total", "Assets & Savings", and "Liabilities"
-  sub-total cards.
+- **One-click balance refresh** — displays available Akahu balances promptly,
+  checks for provider updates in the background, and shows each account's source
+  freshness separately from download time. Slow providers do not hold up other
+  accounts. See [refresh behaviour](docs/akahu-refresh.md).
+- **Wealth overview** — review saved net worth, signed assets and liabilities over
+  30, 90 or 360 days or all available history. Expand Needs attention for older
+  balances and provider problems. See [dashboard details](docs/dashboard.md).
+- **Hide balances** — hide amounts and charts on this device. Account names,
+  institutions and dates remain visible. Opening another screen requires
+  showing balances again.
+- **Dashboard** — a card per account showing current balance, direction since
+  the previous saved value, and 30/90/180/270/360-day change chips, plus virtual
+  "Total", "Assets & Savings", and "Liabilities" sub-total cards. The same
+  direction indicator appears beside Current Value on each account page.
 - **All-time-high badge (⭐)** — a card earns a star when its latest balance
   equals its all-time maximum.
 - **Per-account history** — click any card for a line chart of the account over

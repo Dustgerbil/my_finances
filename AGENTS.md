@@ -128,7 +128,11 @@ Production builds are signed with the self-signed identity
 
 ## Data model (SQLite)
 
-- `accounts(id PK, name, type, institution, currency, is_manual, is_ignored)`
+- `accounts(id PK, name, type, institution, currency, is_manual, is_ignored,
+  interest_rate, repayment_amount, repayment_frequency,
+  repayment_frequency_unit, rate_expiry, initial_next_repayment_date)` — the
+  repayment fields are nullable and only apply to accounts whose latest balance
+  is negative.
 - `account_values(id PK, account_id FK, balance REAL, recorded_date TEXT 'YYYY-MM-DD')`
 - `fetch_log(id PK, fetched_at TEXT 'YYYY-MM-DD')` — one row per successful fetch day
 - `settings(key PK, value TEXT)` — keys: `autofetch` (`"true"`|`"false"`),
@@ -145,6 +149,12 @@ Three synthetic rows live in `accounts` with ids `__total__`,
 values are **derived** by summing real account balances. They appear as cards on
 the dashboard (Total, Assets & Savings subtotal, Liabilities subtotal) and each
 has its own history graph.
+
+The Liabilities subtotal never has editable repayment terms. Its next repayment
+is the earliest derived next date among its included liability accounts, and its
+estimated payoff is the latest individual payoff date. If any included liability
+lacks a valid estimate, the subtotal has no payoff estimate and identifies the
+accounts that need repayment details.
 
 **One value per day per account is the intended model** (spec: "saves no more
 than once a day"). Automatic fetches early-return `"Already fetched today"` if
@@ -163,12 +173,15 @@ graphs zig-zag vertically and look "stale". (See history fix, 2026-06-18.)
 
 | Command | Purpose |
 |---|---|
-| `fetch_akahu_balances` | Trigger Akahu refresh, fetch accounts, store NZD-only, recompute totals. `force=false` is once/day; `force=true` replaces today's snapshot. |
+| `fetch_akahu_balances` / `get_akahu_refresh_status` | Start or observe the native Akahu download/refresh task. `force=false` is once/day; `force=true` re-downloads cached data. |
 | `get_accounts_summary` | Cards data, incl. virtual accounts (`id LIKE '__'`). |
+| `get_other_accounts_summary` | Latest values for ignored real accounts only; excludes all virtual totals. |
 | `get_account_history` | Per-account values for the line chart. |
-| `get_account_changes` | 30d/180d/360d change chips (lookback by recorded_date). |
+| `set_asset_liabilities` | Atomically replace an asset's linked liabilities; each liability can belong to one asset. Desktop only. |
+| `get_account_changes` | 30d/90d/180d/270d/360d/all-time change chips (lookback by recorded_date). |
 | `get_all_accounts_config` | All real accounts (excl. virtual) for config screen. |
 | `toggle_ignore_account` | Flip `is_ignored`; recomputes totals. Virtual accounts rejected. |
+| `update_liability_repayment` | Store optional repayment terms for an account whose latest balance is negative. |
 | `add_manual_account` | Insert manual account row. |
 | `add_manual_account_value` | Insert today's value for a manual account; recomputes totals. |
 | `has_akahu_credentials` / `save_akahu_credentials` | keychain read/write. |
@@ -189,12 +202,42 @@ graphs zig-zag vertically and look "stale". (See history fix, 2026-06-18.)
 - **Autofetch:** when enabled, Dashboard auto-fetches once on first load if
   credentials exist (guarded by a `useRef` so it doesn't loop). This uses
   `force=false`; the always-visible manual "Refresh now" action uses
-  `force=true` to replace today's snapshot with current Akahu data.
-- **Max-balance ⭐ badge:** shown on a card when `latest_balance == max_balance`.
-- **Ignore:** ignored accounts are hidden from the dashboard *and* excluded from
-  virtual total sums.
-- **Changes lookback:** `get_account_changes` returns `None` when the account's
-  earliest recorded_date is after the lookback date (not enough history yet).
+  `force=true` to re-download available Akahu data. A single native task saves
+  cached balances promptly, then checks provider updates in the background.
+  Freshness is shown per account; a stale provider never blocks other balances.
+  Before changing refresh, freshness labels, or mobile timestamp export, read
+  `docs/akahu-refresh.md` for the request bounds, cooldown, and regression checks.
+- **Max-balance ⭐ badge:** shown after the balance direction indicator on
+  Dashboard cards and Account Detail's Current Value when the latest balance
+  equals the all-time maximum. When no direction is shown, it sits directly
+  after the balance.
+- **Balance direction:** Dashboard balances and Account Detail's Current Value
+  compare the newest stored value with the immediately preceding stored value:
+  up arrow for higher and down arrow for lower. Unchanged values and accounts
+  with fewer than two values show no direction. Same-day refreshes replace
+  today's value, so the comparison remains against the previous saved day.
+- **Retired accounts:** `settings` keys `retired_account:<id>` store `true`/`false`.
+  `AccountSummary.is_retired` controls dashboard card visibility; summaries still
+  include retired accounts so virtual breakdown charts remain consistent with totals.
+  `/retired-accounts` provides history access; retirement and restoration toggles
+  live on individual Account Detail pages (`AccountHistory.is_retired`). Retirement never
+  changes balances, total inclusion, or historical snapshots. Restore a retired
+  account before ignoring it; virtual and ignored accounts cannot be retired.
+- **Ignore:** ignored accounts are hidden from the dashboard and excluded from
+  virtual total sums, but remain visible with their latest values on the
+  read-only Other Accounts screen.
+- **Asset equity:** `settings` keys `liability_asset:<liability id>` hold the asset
+  id; an empty value explicitly unlinks it and survives keep-live conflict merges.
+  `AccountHistory.asset_financing` supplies linked liabilities, available choices,
+  debt, equity amount and equity percentage. Calculations use latest recorded
+  balances, with debt `max(-balance, 0)`. Missing balances prevent calculation;
+  zero/non-positive asset values have no percentage. Links preserve paid-off,
+  retired and ignored liabilities and never change virtual totals. The Mac snapshot
+  exports these settings for read-only iOS display. See `docs/asset-equity.md`.
+- **Changes lookback:** `get_account_changes` returns `None` for a fixed period
+  when the account's earliest recorded_date is after the lookback date (not
+  enough history yet). The all-time change compares the latest balance with the
+  earliest recorded balance.
 - **Frontend↔backend types must stay in sync:** `src/types.ts` mirrors the Rust
   structs in `lib.rs`. When changing a struct, update both.
 - All Tauri commands are invoked from the frontend via `@tauri-apps/api/core`'s
@@ -226,6 +269,22 @@ graphs zig-zag vertically and look "stale". (See history fix, 2026-06-18.)
 
 - ⚠️ **Ask first** before: database schema changes, adding dependencies.
 - 🚫 **Never:** commit secrets, edit `node_modules/`, modify CI config.
+
+## iOS read-only reader
+
+- See `docs/ios-read-only-sync.md`. Build with `bash scripts/ios.sh build --debug
+  --target aarch64-sim --no-sign --ci`; the script selects Xcode locally.
+- Keep iOS financial commands read-only. Do not register desktop mutation,
+  credential, backup, or Akahu commands in the iOS handler, or run desktop database
+  startup/migrations on the mobile cache.
+- Mac exports only financial tables and allowlisted settings into
+  `iCloud Drive/my_finances/mobile/read-only.db`. Never export credentials or
+  machine-local configuration. Preserve stored historical totals and retirement.
+- The native iOS bridge remembers a user-selected folder bookmark, coordinates
+  downloads, and stages local snapshots. Validate before atomic cache replacement;
+  failures must preserve the last valid offline data.
+- Simulator checks do not prove real-device iCloud delivery or Personal Team
+  provisioning. Report those verification boundaries explicitly.
 
 ## When you change something
 
