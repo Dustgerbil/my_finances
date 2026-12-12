@@ -186,3 +186,9 @@ export interface FinancialReport {
     change: number | null; liabilities: FinancingLiability[]; history: ReportSeriesPoint[];
   }[];
 }
+
+export interface DashboardData {
+  accounts: AccountSummary[];
+  changes: Record<string, AccountChange[]>;
+  trend: ReportBalance[];
+}

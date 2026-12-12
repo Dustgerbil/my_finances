@@ -1,5 +1,6 @@
 import AccountFreshness from "../components/AccountFreshness";
 import { useAkahuRefresh } from "../useAkahuRefresh";
+import Overview from "../components/Overview";
 import WealthComparison from "../components/WealthComparison";
 import { useReadOnly } from "../sync";
 import { useState, useEffect, useCallback, useRef } from "react";
@@ -7,7 +8,7 @@ import { NavLink, useNavigate } from "react-router";
 import { invoke } from "@tauri-apps/api/core";
 import { useLiveData } from "../useLiveData";
 import { Cell, Pie, PieChart } from "recharts";
-import type { AccountSummary, AccountChange } from "../types";
+import type { AccountSummary, DashboardData } from "../types";
 import { formatAccountType } from "../format";
 import BalanceDirection from "../components/BalanceDirection";
 import { daysUntilRateExpiry } from "../rateExpiry";
@@ -48,7 +49,9 @@ function buildAccountMix(items: AccountSummary[]): AccountMixSlice[] {
   }));
 }
 
-export default function Dashboard() {
+const readAccounts = () => invoke<DashboardData>("get_dashboard");
+
+export default function Dashboard({ hidden, togglePrivacy }: { hidden: boolean; togglePrivacy: () => void }) {
   const readOnly = useReadOnly();
   const navigate = useNavigate();
   const { status, error: refreshError, start: startRefresh, busy: fetching } = useAkahuRefresh();
@@ -68,25 +71,27 @@ export default function Dashboard() {
     };
   }, []);
 
-  const checkCredentials = useCallback(async () => {
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [checkingBackup, setCheckingBackup] = useState(false);
+  const backupStarted = useRef(false);
+  const checkBackup = useCallback(async () => {
+    setCheckingBackup(true);
     try {
-      const ok = await invoke<boolean>("has_akahu_credentials");
-      setHasCredentials(ok);
-    } catch {
-      setHasCredentials(false);
+      await invoke<boolean>("maybe_backup_on_launch");
+      setBackupError(null);
+    } catch (err) {
+      setBackupError(String(err));
+    } finally {
+      setCheckingBackup(false);
     }
   }, []);
 
-  const readAccounts = useCallback(async () => {
-    const accounts = await invoke<AccountSummary[]>("get_accounts_summary");
-    const results = await Promise.all(accounts.map(async (item) => {
-      const changes = await invoke<AccountChange[]>("get_account_changes", {
-        accountId: item.account.id,
-      }).catch(() => []);
-      return [item.account.id, changes] as const;
-    }));
-    return { accounts, changes: Object.fromEntries(results) };
-  }, []);
+  useEffect(() => {
+    if (readOnly || backupStarted.current) return;
+    backupStarted.current = true;
+    void checkBackup();
+  }, [readOnly, checkBackup]);
+
   const { data, loading, error } = useLiveData(readAccounts);
   const accounts = data?.accounts ?? [];
   const changes = data?.changes ?? {};
@@ -94,22 +99,16 @@ export default function Dashboard() {
   // Auto-fetch on first load if enabled
   useEffect(() => {
     if (readOnly) return;
-    const init = async () => {
-      const enabled = await invoke<boolean>("get_autofetch_setting").catch(() => false);
-
-      // Kick off a backup if a frequency is set and one is due (fire-and-forget;
-      // mirrors the autofetch pattern). Runs in parallel with the fetch below.
-      invoke<boolean>("maybe_backup_on_launch").catch(() => {});
-
-      if (enabled && !didAutofetch.current) {
-        didAutofetch.current = true;
-        const credsOk = await invoke<boolean>("has_akahu_credentials").catch(() => false);
-        if (credsOk) await startRefresh(false);
-      }
-    };
-    init();
-    checkCredentials();
-  }, [checkCredentials, startRefresh, readOnly]);
+    if (didAutofetch.current) return;
+    didAutofetch.current = true;
+    void Promise.all([
+      invoke<boolean>("get_autofetch_setting").catch(() => false),
+      invoke<boolean>("has_akahu_credentials").catch(() => false),
+    ]).then(([enabled, available]) => {
+      setHasCredentials(available);
+      if (enabled && available) void startRefresh(false);
+    });
+  }, [startRefresh, readOnly]);
 
   const handleFetch = () => void startRefresh(true);
 
@@ -339,12 +338,12 @@ export default function Dashboard() {
             </div>
             {raw.combined && <div className="account-date">{`Combined · ${raw.combined.account_count} accounts`}</div>}
             <div className="account-balance balance-with-direction">
-              <span>{formatCurrency(item.latest_balance)}</span>
-              <BalanceDirection
+              <span>{hidden ? "••••••" : formatCurrency(item.latest_balance)}</span>
+              {!hidden && <BalanceDirection
                 current={item.latest_balance}
                 previous={item.previous_balance}
-              />
-              {isAtMax && (
+              />}
+              {!hidden && isAtMax && (
                 <span className="alltime-high" role="img" aria-label="All-time high" title="All-time high">
                   ⭐
                 </span>
@@ -356,7 +355,7 @@ export default function Dashboard() {
               </div>
             )}
             {!isVirtual && (!item.account.is_manual || item.freshness) && <AccountFreshness freshness={item.freshness} combined={!!raw.combined} />}
-            {cardChanges && cardChanges.length > 0 && (
+            {!hidden && cardChanges && cardChanges.length > 0 && (
               <div className="account-changes">
                 {cardChanges.map((ch) => {
                   if (ch.change_amount == null) return null;
@@ -387,9 +386,9 @@ export default function Dashboard() {
               </div>
             )}
           </div>
-          {isTotal
+          {!hidden && (isTotal
             ? renderGrandTotalWaterfall()
-            : isVirtual && renderAccountMix(mixAccounts)}
+            : isVirtual && renderAccountMix(mixAccounts))}
         </div>
       </button>
       </div>
@@ -431,8 +430,17 @@ export default function Dashboard() {
       <nav className="report-top-nav dashboard-nav" aria-label="Main navigation">
         <NavLink to="/" end>Dashboard</NavLink>
         <NavLink to="/reports">Reports</NavLink>
+        <button className="btn btn-secondary privacy-toggle" onClick={togglePrivacy}>
+          {hidden ? "Show balances" : "Hide balances"}
+        </button>
       </nav>
 
+      {backupError !== null && !readOnly && <div className="status status-error backup-alert" role="alert">
+        <span>Automatic backup failed.{!hidden && " " + backupError}</span>
+        <button className="btn btn-secondary" disabled={checkingBackup} onClick={checkBackup}>
+          {checkingBackup ? "Checking…" : "Retry backup"}
+        </button>
+      </div>}
       {refreshError && <div className="status status-error" role="alert">{refreshError}</div>}
       {status && status.phase !== "idle" && (
         <div className={`status status-${status.phase === "error" ? "error" : status.phase === "warning" ? "warning" : fetching ? "loading" : "success"}`} role="status">{status.message}</div>
@@ -478,12 +486,13 @@ export default function Dashboard() {
         </div>
       ) : (
         <>
+          {data && <Overview data={data} hidden={hidden} today={today} />}
           {/* Total section */}
           {totalAccount && (
             <div className="card-grid">{renderCard(totalAccount)}</div>
           )}
 
-          <WealthComparison total={totalAccount?.latest_balance} />
+          {!hidden && <WealthComparison total={totalAccount?.latest_balance} />}
 
           {/* Positive balances */}
           {positiveAccounts.length > 0 && (

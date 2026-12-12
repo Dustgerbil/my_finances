@@ -38,6 +38,7 @@ const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:1420';
           await new Promise(resolve => setTimeout(resolve, 120));
           return initial; // Deliberately older than the most recent event.
         }
+        if (cmd === 'get_dashboard') return { accounts: ['bank', 'sharesies'].map(id => ({ account: account(id), is_retired: false, combined: null, freshness: freshness(id), latest_balance: id === 'bank' ? fixture.balance : 500, previous_balance: 90, latest_date: now.slice(0, 10), max_balance: 600 })), changes: {}, trend: [] };
         if (cmd === 'get_accounts_summary' || cmd === 'get_other_accounts_summary') return ['bank', 'sharesies'].map(id => ({ account: account(id), is_retired: false, combined: null, freshness: freshness(id), latest_balance: id === 'bank' ? fixture.balance : 500, previous_balance: 90, latest_date: now.slice(0, 10), max_balance: 600 }));
         if (cmd === 'get_account_changes') return [];
         if (cmd === 'add_manual_account_value') {

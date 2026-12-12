@@ -39,6 +39,7 @@ const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:1420';
         if (cmd === 'set_asset_liabilities') { fixture.linked = args.liabilityIds; await changed(); return; }
         if (cmd === 'add_manual_account_value') { fixture.balance = args.request.balance; await changed(); return; }
         if (cmd === 'update_liability_repayment') { fixture.rate = args.request.interest_rate; await changed(); return; }
+        if (cmd === 'get_dashboard') return { accounts: Array.from({ length: 24 }, (_, i) => ({ account: { ...account('house'), id: 'house' + i, name: 'Test account ' + i }, is_retired: location.hash.includes('retired-accounts'), latest_balance: fixture.balance, previous_balance: 700000, latest_date: '2026-10-11', max_balance: fixture.balance })), changes: {}, trend: [] };
         if (cmd === 'get_accounts_summary' || cmd === 'get_other_accounts_summary') return Array.from({ length: 24 }, (_, i) => ({ account: { ...account('house'), id: 'house' + i, name: 'Test account ' + i }, is_retired: location.hash.includes('retired-accounts'), latest_balance: fixture.balance, previous_balance: 700000, latest_date: '2026-10-11', max_balance: fixture.balance }));
         return null;
       }, { shouldMockEvents: true });

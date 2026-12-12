@@ -260,6 +260,9 @@ fn init_db(conn: &Connection) {
         CREATE INDEX IF NOT EXISTS idx_account_values_account_id
             ON account_values(account_id);
 
+        CREATE INDEX IF NOT EXISTS idx_values_account_date_id
+            ON account_values(account_id, recorded_date DESC, id DESC);
+
         CREATE INDEX IF NOT EXISTS idx_account_values_date
             ON account_values(recorded_date);
         ",
@@ -1531,18 +1534,10 @@ fn query_accounts_summary(
                         EXISTS(SELECT 1 FROM settings WHERE key = 'retired_account:' || a.id AND value = 'true'),
                         EXISTS(SELECT 1 FROM settings WHERE key = 'floating_rate:' || a.id AND value = 'true')
                  FROM accounts a
-                 LEFT JOIN (
-                     SELECT account_id, balance, recorded_date
-                     FROM (
-                         SELECT account_id, balance, recorded_date,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY account_id
-                                    ORDER BY recorded_date DESC, id DESC
-                                ) AS rn
-                         FROM account_values
-                     )
-                     WHERE rn = 1
-                 ) av ON a.id = av.account_id
+                 LEFT JOIN account_values av ON av.id = (
+                     SELECT id FROM account_values WHERE account_id = a.id
+                     ORDER BY recorded_date DESC, id DESC LIMIT 1
+                 )
                  WHERE {visibility_filter}
                  ORDER BY CASE WHEN a.id = '__total__' THEN 0
                                WHEN a.id = '__assets_total__' THEN 1
@@ -2337,22 +2332,118 @@ fn query_display_summaries(
     ignored_only: bool,
 ) -> Result<Vec<AccountSummary>, String> {
     let mut summaries = query_accounts_summary(db, ignored_only)?;
+    let links = asset_parent_links(db)?;
     for item in &mut summaries {
-        let ids = asset_member_ids(db, &item.account.id)?;
-        if ids.len() < 2 {
-            continue;
+        if links.values().any(|parent| parent == &item.account.id) {
+            populate_combined_summary(db, item)?;
         }
-        let values = query_account_values(db, &item.account.id, true)?;
-        item.combined = Some(CombinedAssetSummary {
-            freshness: account_group_freshness(db, &ids)?,
-            account_count: ids.len(),
-            latest_balance: values.last().map(|v| v.balance),
-            previous_balance: previous_stored_balance(&values),
-            latest_date: values.last().map(|v| v.recorded_date.clone()),
-            max_balance: values.iter().map(|v| v.balance).reduce(f64::max),
-        });
     }
     Ok(summaries)
+}
+
+// Reuse the linked history for both the summary and change chips.
+fn populate_combined_summary(
+    db: &Connection,
+    item: &mut AccountSummary,
+) -> Result<Option<Vec<AccountValue>>, String> {
+    let ids = asset_member_ids(db, &item.account.id)?;
+    if ids.len() < 2 {
+        return Ok(None);
+    }
+    let values = query_account_values(db, &item.account.id, true)?;
+    item.combined = Some(CombinedAssetSummary {
+        freshness: account_group_freshness(db, &ids)?,
+        account_count: ids.len(),
+        latest_balance: values.last().map(|v| v.balance),
+        previous_balance: previous_stored_balance(&values),
+        latest_date: values.last().map(|v| v.recorded_date.clone()),
+        max_balance: values.iter().map(|v| v.balance).reduce(f64::max),
+    });
+    Ok(Some(values))
+}
+
+#[derive(Serialize)]
+struct DashboardData {
+    accounts: Vec<AccountSummary>,
+    changes: std::collections::BTreeMap<String, Vec<AccountChange>>,
+    trend: Vec<ReportBalance>,
+}
+
+fn query_dashboard(db: &Connection, today: NaiveDate) -> Result<DashboardData, String> {
+    let mut accounts = query_accounts_summary(db, false)?;
+    let links = asset_parent_links(db)?;
+    let mut changes = std::collections::BTreeMap::new();
+    let mut trend = Vec::new();
+    let mut lookup = db
+        .prepare(
+            "SELECT balance, recorded_date FROM account_values
+         WHERE account_id = ?1 AND recorded_date <= ?2
+         ORDER BY recorded_date DESC, id DESC LIMIT 1",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut earliest = db
+        .prepare("SELECT MIN(recorded_date) FROM account_values WHERE account_id = ?1")
+        .map_err(|e| e.to_string())?;
+    for item in &mut accounts {
+        if item.is_retired {
+            continue;
+        }
+        let combined = if links.values().any(|parent| parent == &item.account.id) {
+            populate_combined_summary(db, item)?
+        } else {
+            None
+        };
+        let id = &item.account.id;
+        let periods = if let Some(values) = combined {
+            changes_from_values(&values, today)
+        } else if id == "__total__" {
+            // Use the saved net worth series, never today's membership applied backwards.
+            let values = query_account_values(db, id, false)?;
+            let periods = changes_from_values(&values, today);
+            trend = values
+                .into_iter()
+                .map(|v| ReportBalance {
+                    balance: v.balance,
+                    recorded_date: v.recorded_date,
+                })
+                .collect();
+            periods
+        } else {
+            let first: Option<String> = earliest
+                .query_row([id], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            calculate_changes(item.latest_balance, today, |cutoff| {
+                let Some(date) = cutoff.or_else(|| first.clone()) else {
+                    return Ok(None);
+                };
+                lookup
+                    .query_row([id, &date], |r| {
+                        Ok(ReportBalance {
+                            balance: r.get(0)?,
+                            recorded_date: r.get(1)?,
+                        })
+                    })
+                    .optional()
+                    .map_err(|e| e.to_string())
+            })?
+        };
+        changes.insert(id.clone(), periods);
+    }
+    Ok(DashboardData {
+        accounts,
+        changes,
+        trend,
+    })
+}
+
+#[tauri::command(async)]
+fn get_dashboard(state: State<'_, AppState>) -> Result<DashboardData, String> {
+    with_db_ro(&state, |db| {
+        let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = query_dashboard(&tx, Local::now().date_naive())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
+    })
 }
 
 fn account_group_freshness(
@@ -3277,7 +3368,24 @@ fn delete_last_manual_value(
 }
 
 fn changes_from_values(values: &[AccountValue], today: NaiveDate) -> Vec<AccountChange> {
-    let current = values.last().map(|v| v.balance);
+    calculate_changes(values.last().map(|v| v.balance), today, |cutoff| {
+        let value = match cutoff {
+            Some(date) => values.iter().rev().find(|v| v.recorded_date <= date),
+            None => values.first(),
+        };
+        Ok(value.map(|v| ReportBalance {
+            balance: v.balance,
+            recorded_date: v.recorded_date.clone(),
+        }))
+    })
+    .expect("in-memory lookup is infallible")
+}
+
+fn calculate_changes(
+    current: Option<f64>,
+    today: NaiveDate,
+    mut lookup: impl FnMut(Option<String>) -> Result<Option<ReportBalance>, String>,
+) -> Result<Vec<AccountChange>, String> {
     [
         ("30d", Some(30)),
         ("90d", Some(90)),
@@ -3289,24 +3397,23 @@ fn changes_from_values(values: &[AccountValue], today: NaiveDate) -> Vec<Account
     .into_iter()
     .map(|(period, days)| {
         let previous = match days {
-            None => values.first(),
-            Some(days) => today
-                .checked_sub_signed(Duration::days(days))
-                .and_then(|date| {
-                    let cutoff = date.format("%Y-%m-%d").to_string();
-                    values.iter().rev().find(|v| v.recorded_date <= cutoff)
-                }),
+            None => lookup(None)?,
+            Some(days) => match today.checked_sub_signed(Duration::days(days)) {
+                Some(date) => lookup(Some(date.to_string()))?,
+                None => None,
+            },
         };
-        let amount = current.zip(previous).map(|(cur, prev)| cur - prev.balance);
-        AccountChange {
+        let previous_balance = previous.as_ref().map(|v| v.balance);
+        let amount = current.zip(previous_balance).map(|(cur, prev)| cur - prev);
+        Ok(AccountChange {
             period: period.into(),
-            previous_balance: previous.map(|v| v.balance),
-            previous_date: previous.map(|v| v.recorded_date.clone()),
+            previous_balance,
+            previous_date: previous.map(|v| v.recorded_date),
             change_amount: amount,
-            change_percent: amount.zip(previous).and_then(|(amount, prev)| {
-                (prev.balance != 0.0).then(|| amount / prev.balance.abs() * 100.0)
-            }),
-        }
+            change_percent: amount
+                .zip(previous_balance)
+                .and_then(|(amount, prev)| (prev != 0.0).then(|| amount / prev.abs() * 100.0)),
+        })
     })
     .collect()
 }
@@ -3857,31 +3964,18 @@ fn restore_backup(state: State<'_, AppState>, backup_path: String) -> Result<Str
 /// mirroring the autofetch pattern.
 #[tauri::command]
 fn maybe_backup_on_launch(state: State<'_, AppState>) -> Result<bool, String> {
-    let frequency = with_db_ro(&state, |db| {
-        let v: String = db
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'backup_frequency'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| "off".to_string());
-        Ok(v)
+    let (frequency, last_iso): (String, Option<String>) = with_db_ro(&state, |db| {
+        db.query_row(
+            "SELECT COALESCE((SELECT value FROM settings WHERE key='backup_frequency'), 'off'),
+                    (SELECT value FROM settings WHERE key='last_backup_at')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())
     })?;
-    let interval = match backup_interval_secs(&frequency) {
-        Some(s) => s,
-        None => return Ok(false), // "off"
+    let Some(interval) = backup_interval_secs(&frequency) else {
+        return Ok(false);
     };
-
-    let last_iso: Option<String> = with_db_ro(&state, |db| {
-        let v: Option<String> = db
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'last_backup_at'",
-                [],
-                |row| row.get(0),
-            )
-            .ok();
-        Ok(v)
-    })?;
 
     let due = match last_iso {
         None => true, // never backed up -> due immediately
@@ -4529,6 +4623,78 @@ mod tests {
             ('new',120,'2026-04-01'),('third',50,'2026-01-01'),('loan',-10,'2026-01-01'),('foreign',10,'2026-01-01');
             INSERT INTO settings(key,value) VALUES('retired_account:old','true');").unwrap();
         db
+    }
+
+    #[test]
+    #[ignore = "manual timing comparison with synthetic history"]
+    fn dashboard_read_benchmark() {
+        let db = test_db();
+        db.execute_batch(
+            "DELETE FROM accounts;
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<39)
+            INSERT INTO accounts(id,name) SELECT 'a'||i,'Synthetic '||i FROM ids;
+            INSERT INTO accounts(id,name) VALUES('__total__','Total');
+            WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<1824)
+            INSERT INTO account_values(account_id,balance,recorded_date)
+            SELECT id,n%97,date('2020-01-01','+'||n||' days') FROM days CROSS JOIN accounts;",
+        )
+        .unwrap();
+        let today = NaiveDate::from_ymd_opt(2024, 12, 30).unwrap();
+        let mut timings = [vec![], vec![]];
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let old = query_display_summaries(&db, false).unwrap();
+            for item in &old {
+                let values = query_account_values(&db, &item.account.id, true).unwrap();
+                std::hint::black_box(changes_from_values(&values, today));
+            }
+            timings[0].push(start.elapsed());
+            let start = std::time::Instant::now();
+            let data = query_dashboard(&db, today).unwrap();
+            timings[1].push(start.elapsed());
+            assert_eq!(data.changes.len(), 40);
+            assert_eq!(data.trend.len(), 1825);
+        }
+        for times in &mut timings {
+            times.sort();
+        }
+        println!(
+            "Median full histories vs dashboard (both indexed): {:?} vs {:?}",
+            timings[0][3], timings[1][3]
+        );
+    }
+
+    #[test]
+    fn dashboard_matches_history_for_sparse_duplicate_and_linked_values() {
+        let db = provider_assets_db();
+        recompute_total(&db, "2026-04-01").unwrap();
+        db.execute_batch(
+            "UPDATE accounts SET is_ignored=1 WHERE id='foreign';
+            INSERT INTO account_values(account_id,balance,recorded_date) VALUES
+            ('account-1',12,'2026-02-01'),('account-1',0,'2026-02-01'),('account-1',7,'2026-05-01'),
+            ('__total__',91,'2026-01-02'),('__total__',92,'2026-01-02');",
+        )
+        .unwrap();
+        set_linked_assets_in_db(&db, "new", &["old".into()]).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
+        let data = query_dashboard(&db, today).unwrap();
+        assert_eq!(data.trend[0].balance, 92.);
+        assert!(!data.changes.contains_key("foreign"));
+        assert!(!data.changes.contains_key("old"));
+        assert!(data
+            .accounts
+            .iter()
+            .any(|a| a.account.id == "old" && a.is_retired));
+        assert_eq!(data.changes["new"][5].change_amount, Some(20.));
+        assert_eq!(data.changes["account-1"][5].previous_balance, Some(0.));
+        for (id, changes) in data.changes {
+            let history = query_account_values(&db, &id, true).unwrap();
+            assert_eq!(
+                serde_json::to_value(changes).unwrap(),
+                serde_json::to_value(changes_from_values(&history, today)).unwrap(),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -5748,6 +5914,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_dashboard,
             get_accounts_summary,
             get_other_accounts_summary,
             get_account_history,
@@ -5835,6 +6002,7 @@ pub fn run() {
             fetch_akahu_balances,
             get_akahu_refresh_status,
             print_financial_report,
+            get_dashboard,
             get_accounts_summary,
             set_account_retired,
             set_asset_liabilities,

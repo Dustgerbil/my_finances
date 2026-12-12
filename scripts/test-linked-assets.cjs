@@ -33,6 +33,7 @@ const origin = process.env.TEST_ORIGIN || 'http://127.0.0.1:15380';
         if (cmd === 'get_account_history') { fixture.reads++; return history(args); }
         if (cmd === 'get_account_changes') return [{ period: 'all', change_amount: fixture.linked.length && args.includeLinked !== false ? 150 : 200, change_percent: fixture.linked.length && args.includeLinked !== false ? 150 : null }];
         if (cmd === 'set_linked_assets') { fixture.writes++; if (fixture.failSave) throw new Error('Save failed'); fixture.linked = args.linkedAssetIds; await changed(); return; }
+        if (cmd === 'get_dashboard') return { accounts: ['__total__','__assets_total__','new','old'].map(summary), changes: {}, trend: [] };
         if (cmd === 'get_accounts_summary') return ['__total__','__assets_total__','new','old'].map(summary);
         if (cmd === 'get_other_accounts_summary') return [summary('new')];
         return null;

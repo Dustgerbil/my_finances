@@ -1,6 +1,6 @@
 import { useReadOnly } from "./sync";
-import { Component, lazy, Suspense, type ErrorInfo, type ReactNode } from "react";
-import { Routes, Route, Navigate } from "react-router";
+import { useState, Component, lazy, Suspense, type ErrorInfo, type ReactNode } from "react";
+import { Link, useLocation, Routes, Route, Navigate } from "react-router";
 
 const Reports = lazy(() => import("./pages/Reports"));
 const Dashboard = lazy(() => import("./pages/Dashboard"));
@@ -56,12 +56,33 @@ class AppErrorBoundary extends Component<
 
 function App() {
   const readOnly = useReadOnly();
+  const { pathname } = useLocation();
+  const [hidden, setHidden] = useState(() => {
+    try { return localStorage.getItem("hide-balances") === "true"; }
+    catch { return true; }
+  });
+  const togglePrivacy = () => {
+    try { localStorage.setItem("hide-balances", String(!hidden)); }
+    catch { /* Keep the in-memory toggle usable when web storage is disabled. */ }
+    setHidden(!hidden);
+  };
+  // Keep detail views (including direct links and printed reports) unmounted while masked.
+  if (hidden && pathname !== "/") {
+    return <main className="app empty-state">
+      <h1>Balances hidden</h1>
+      <p>This screen contains financial details.</p>
+      <div className="privacy-actions">
+        <Link to="/">Back to dashboard</Link>
+        <button className="btn btn-primary" onClick={togglePrivacy}>Show balances and continue</button>
+      </div>
+    </main>;
+  }
   return (
     <div className="app">
       <AppErrorBoundary>
         <Suspense fallback={<div className="empty-state"><p>Loading…</p></div>}>
           <Routes>
-            <Route path="/" element={<Dashboard />} />
+            <Route path="/" element={<Dashboard hidden={hidden} togglePrivacy={togglePrivacy} />} />
             <Route path="/reports" element={<Reports />} />
             <Route path="/retired-accounts" element={<RetiredAccounts />} />
             <Route path="/other-accounts" element={<OtherAccounts />} />
